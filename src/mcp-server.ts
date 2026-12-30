@@ -7,6 +7,8 @@ import { createInterface } from 'node:readline';
 import { HousingToolsetError, isHousingToolsetError } from './core/errors.ts';
 import { HousingLedger } from './core/ledger.ts';
 import { ALLOWED_PLATFORMS, ALLOWED_PURPOSES, REQUEST_STATES, assertTransition } from './core/state-machine.ts';
+import { runGuardedSend } from './platforms/kleinanzeigen/send.ts';
+import { createSendPortsFromConfig, loadSendConfigFromEnv } from './platforms/kleinanzeigen/send-config.ts';
 
 const PROTOCOL_VERSION = '2025-06-18';
 const SERVER_INFO = { name: 'housing-toolset', version: '0.1.0' };
@@ -76,10 +78,15 @@ const TOOLS = [
 	{
 		name: 'send',
 		description:
-			'Placeholder for the guarded send path. Validates the request and returns send_adapter_not_implemented without changing state.',
+			'Guarded send for an approved Kleinanzeigen draft through the logged-in contact form, then thread verification. Refuses without the offline send config (HOUSING_TOOLSET_SEND_CONFIG); live sending stays blocked.',
 		inputSchema: {
 			type: 'object',
-			properties: { id: { type: 'string' } },
+			properties: {
+				id: { type: 'string' },
+				agent: { type: 'string' },
+				approvalRef: { type: 'string' },
+				actor: { type: 'string' }
+			},
 			required: ['id'],
 			additionalProperties: false
 		}
@@ -103,7 +110,7 @@ function asRecord(value: unknown): Record<string, unknown> {
 	return value as Record<string, unknown>;
 }
 
-function callTool(name: string, rawArgs: unknown): Record<string, unknown> {
+async function callTool(name: string, rawArgs: unknown): Promise<Record<string, unknown>> {
 	const args = asRecord(rawArgs);
 	switch (name) {
 		case 'status':
@@ -160,11 +167,23 @@ function callTool(name: string, rawArgs: unknown): Record<string, unknown> {
 			}
 			// Validates the transition without changing any state.
 			assertTransition(record.state, 'sending');
-			throw new HousingToolsetError(
-				'send_adapter_not_implemented',
-				'the guarded send path is not implemented in this issue; the request was not changed',
-				{ id: record.id, state: record.state }
-			);
+			const config = loadSendConfigFromEnv();
+			if (!config) {
+				throw new HousingToolsetError(
+					'send_adapter_unavailable',
+					'no guarded send adapter is configured; live sending is blocked by default and the request was not changed',
+					{ id: record.id, state: record.state }
+				);
+			}
+			const ports = createSendPortsFromConfig(config);
+			const result = await runGuardedSend(db(), record.id, {
+				agent: typeof args.agent === 'string' ? args.agent : ports.agent,
+				approvalRef: typeof args.approvalRef === 'string' ? args.approvalRef : undefined,
+				actor: typeof args.actor === 'string' ? args.actor : undefined,
+				worker: ports.worker,
+				pages: ports.pages
+			});
+			return { ...result };
 		}
 		default:
 			throw new HousingToolsetError('validation_error', `unknown tool: ${name}`);
@@ -188,7 +207,7 @@ function toolError(code: string, message: string, details: Record<string, unknow
 	return { content: [{ type: 'text', text: JSON.stringify(payload) }], isError: true };
 }
 
-function handleRequest(message: JsonRpcRequest): void {
+async function handleRequest(message: JsonRpcRequest): Promise<void> {
 	const id = (message.id ?? null) as JsonRpcId;
 	const method = message.method;
 	if (typeof method !== 'string') {
@@ -223,7 +242,7 @@ function handleRequest(message: JsonRpcRequest): void {
 			return;
 		}
 		try {
-			const payload = callTool(name, toolArgs);
+			const payload = await callTool(name, toolArgs);
 			rpcResult(id, {
 				content: [{ type: 'text', text: JSON.stringify(payload) }],
 				structuredContent: payload,
@@ -263,8 +282,10 @@ function handleLine(line: string): void {
 		if (message.method === 'notifications/initialized' || message.method === 'initialized') return;
 		return;
 	}
-	handleRequest(message);
+	chain = chain.then(() => handleRequest(message)).catch(() => undefined);
 }
+
+let chain: Promise<void> = Promise.resolve();
 
 const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
 input.on('line', handleLine);

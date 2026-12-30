@@ -7,6 +7,8 @@ import { readFileSync } from 'node:fs';
 import { EXIT_CODES, HousingToolsetError, exitCodeForError, isHousingToolsetError } from './core/errors.ts';
 import { HousingLedger, type RequestRecord } from './core/ledger.ts';
 import { assertTransition } from './core/state-machine.ts';
+import { runGuardedSend } from './platforms/kleinanzeigen/send.ts';
+import { createSendPortsFromConfig, loadSendConfigFromEnv } from './platforms/kleinanzeigen/send-config.ts';
 
 type ParsedArgs = {
 	positionals: string[];
@@ -83,15 +85,18 @@ function usage(): string {
 		'          --purpose <purpose> (--message <text> | --message-file <path>) [--actor <name>]',
 		'  approve <id> --approval-ref <ref> --approver <name> --message-sha256 <hash>',
 		'          [--listing-id <id>] [--actor <name>]',
-		'  send <id>                      placeholder; validates the request and exits non-zero',
+		'  send <id> [--agent <name>] [--approval-ref <ref>] [--actor <name>]',
+		'                                 guarded send; needs the offline test config',
+		'                                 (HOUSING_TOOLSET_SEND_CONFIG), otherwise refuses',
 		'  verify <id>                    placeholder; validates the request and exits non-zero',
 		'',
-		'Exit codes: 0 ok, 2 validation error, 3 not found, 4 state/approval conflict, 5 adapter not implemented.',
+		'Exit codes: 0 ok, 2 validation error, 3 not found, 4 state/approval conflict or pre-send check,',
+		'            5 adapter not implemented or not configured, 6 human check or unverified send.',
 		'State directory: $HOUSING_TOOLSET_HOME or ~/.local/share/housing-toolset.'
 	].join('\n');
 }
 
-function run(argv: string[]): number {
+async function run(argv: string[]): Promise<number> {
 	if (argv.length === 0 || argv[0] === '-h' || argv[0] === '--help' || argv[0] === 'help') {
 		process.stdout.write(`${usage()}\n`);
 		return EXIT_CODES.ok;
@@ -252,7 +257,7 @@ function run(argv: string[]): number {
 				return EXIT_CODES.ok;
 			}
 			case 'send': {
-				const parsed = parse([]);
+				const parsed = parse(['agent', 'approval-ref', 'actor']);
 				if (parsed.positionals.length !== 1) {
 					throw new HousingToolsetError('validation_error', 'send needs exactly one request id');
 				}
@@ -265,11 +270,28 @@ function run(argv: string[]): number {
 				}
 				// Validates the transition without changing any state.
 				assertTransition(record.state, 'sending');
-				throw new HousingToolsetError(
-					'send_adapter_not_implemented',
-					'the guarded send path is not implemented in this issue; the request was not changed',
-					{ id: record.id, state: record.state }
-				);
+				const config = loadSendConfigFromEnv();
+				if (!config) {
+					throw new HousingToolsetError(
+						'send_adapter_unavailable',
+						'no guarded send adapter is configured; live sending is blocked by default and the request was not changed',
+						{ id: record.id, state: record.state }
+					);
+				}
+				const ports = createSendPortsFromConfig(config);
+				const result = await runGuardedSend(db, record.id, {
+					agent: stringFlag(parsed.flags, 'agent') ?? ports.agent,
+					approvalRef: stringFlag(parsed.flags, 'approval-ref'),
+					actor: stringFlag(parsed.flags, 'actor'),
+					worker: ports.worker,
+					pages: ports.pages
+				});
+				if (wantsJson) printJson(result);
+				else {
+					process.stdout.write(`sent and verified ${result.requestId}\n`);
+					process.stdout.write(`thread: ${result.threadUrl}\n`);
+				}
+				return EXIT_CODES.ok;
 			}
 			case 'verify': {
 				const parsed = parse([]);
@@ -299,7 +321,7 @@ function run(argv: string[]): number {
 }
 
 try {
-	process.exitCode = run(process.argv.slice(2));
+	process.exitCode = await run(process.argv.slice(2));
 } catch (error) {
 	if (isHousingToolsetError(error)) {
 		process.stderr.write(`error ${error.code}: ${error.message}\n`);
