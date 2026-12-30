@@ -65,7 +65,6 @@ export const CONTACT_LINK_SELECTOR = WG_CONTACT_LINK_SELECTOR;
 export const MESSAGE_FIELD_SELECTOR = '#message_input';
 export const SUBMIT_BUTTON_SELECTOR = '#messenger_form button[type=submit]';
 
-export const LISTING_LOAD_WAIT_MS = 3000;
 export const READINESS_TIMEOUT_MS = 3000;
 export const PRE_SEND_READY_TIMEOUT_MARKER = 'PRE_SEND_READY_TIMEOUT';
 

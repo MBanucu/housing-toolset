@@ -232,7 +232,6 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
         const linkMode = process.env.FAKE_MCP_WG_CONTACT_LINK_MODE ?? "one";
         if (
           LOGGED_OUT ||
-          linkMode !== "one" ||
           !tab.url.includes("wg-gesucht.de") ||
           tab.url.includes("/nachricht-senden/") ||
           tab.url.includes("/nachrichten.html")

@@ -765,7 +765,7 @@ export class HousingLedger {
 						});
 					}
 					const parsedCommand = parseWorkerErrorCommand(workerError);
-					const expectedKind = index === 0 ? 'goto' : index === 1 ? 'wait' : 'eval';
+					const expectedKind = index === 0 ? 'goto' : 'eval';
 					if (!parsedCommand || parsedCommand.kind !== expectedKind) {
 						throw validationError('worker error does not show the recorded pre-click failed command', {
 							expectedKind,

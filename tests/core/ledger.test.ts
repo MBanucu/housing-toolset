@@ -14,9 +14,13 @@ import {
 	isPinnedLegacyPreClickRecovery
 } from '../../src/core/pre-send-recovery.ts';
 import {
+	buildPreSendGuardCommand,
+	buildReadinessCommand,
 	buildSendCommands,
 	classifySendBatchFailure,
-	CONTACT_LINK_SELECTOR
+	CONTACT_LINK_SELECTOR,
+	PRE_SEND_GUARD_MARKER,
+	PRE_SEND_READY_TIMEOUT_MARKER
 } from '../../src/platforms/wg-gesucht/send.ts';
 import {
 	ALLOWED_TRANSITIONS,
@@ -773,6 +777,74 @@ test('recoverPreSendFailure accepts metadata generated from the current buildSen
 			workerError,
 			workerLogLines: logLines,
 			reason: 'alignment test for current buildSendCommands indices',
+			actor: 'freebuff-27',
+			recoveryRef: 'room-messages-3505-3507'
+		});
+		assert.equal(recovered.state, 'approved');
+	});
+});
+
+test('recoverPreSendFailure accepts a readiness eval failure at command index 1', () => {
+	withLedger((ledger) => {
+		const title = '12 m2 – Helles WG-Zimmer in der Weststadt';
+		const commands = buildSendCommands(WG_DRAFT.listingUrl, MESSAGE, WG_DRAFT.recipientName, title);
+		const workerError = `✗ step 1: ${commands[1]} — Error: ${PRE_SEND_READY_TIMEOUT_MARKER}`;
+		const failure = classifySendBatchFailure({ ok: false, code: 'tool_error', message: workerError }, commands, MESSAGE);
+		assert.equal(failure.preSendProof, true);
+		assert.equal(failure.failedCommandIndex, 1);
+		assert.equal(failure.failureStage, 'before_contact_click');
+
+		const id = seedUnverifiedForRecovery(ledger, {
+			failureMeta: {
+				stage: 'send_batch',
+				code: 'tool_error',
+				failedCommandIndex: failure.failedCommandIndex,
+				failedCommandKind: failure.failedCommandKind,
+				failureStage: failure.failureStage,
+				preSendProof: failure.preSendProof,
+				workerStep: 1,
+				workerError
+			}
+		});
+		const logLines = workerLogLinesFor(ledger, id);
+		const recovered = ledger.recoverPreSendFailure(id, {
+			workerError,
+			workerLogLines: logLines,
+			reason: 'readiness timeout release test',
+			actor: 'freebuff-27',
+			recoveryRef: 'room-messages-3505-3507'
+		});
+		assert.equal(recovered.state, 'approved');
+	});
+});
+
+test('recoverPreSendFailure accepts a guard eval failure at command index 2', () => {
+	withLedger((ledger) => {
+		const title = '12 m2 – Helles WG-Zimmer in der Weststadt';
+		const commands = buildSendCommands(WG_DRAFT.listingUrl, MESSAGE, WG_DRAFT.recipientName, title);
+		const workerError = `✗ step 2: ${commands[2]} — Error: ${PRE_SEND_GUARD_MARKER}`;
+		const failure = classifySendBatchFailure({ ok: false, code: 'tool_error', message: workerError }, commands, MESSAGE);
+		assert.equal(failure.preSendProof, true);
+		assert.equal(failure.failedCommandIndex, 2);
+		assert.equal(failure.failureStage, 'before_contact_click');
+
+		const id = seedUnverifiedForRecovery(ledger, {
+			failureMeta: {
+				stage: 'send_batch',
+				code: 'tool_error',
+				failedCommandIndex: failure.failedCommandIndex,
+				failedCommandKind: failure.failedCommandKind,
+				failureStage: failure.failureStage,
+				preSendProof: failure.preSendProof,
+				workerStep: 2,
+				workerError
+			}
+		});
+		const logLines = workerLogLinesFor(ledger, id);
+		const recovered = ledger.recoverPreSendFailure(id, {
+			workerError,
+			workerLogLines: logLines,
+			reason: 'guard eval release test',
 			actor: 'freebuff-27',
 			recoveryRef: 'room-messages-3505-3507'
 		});
