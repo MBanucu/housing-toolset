@@ -664,75 +664,68 @@ export class BrowserWorker {
     } catch (error: any) {
       closeError = String(error?.message ?? error);
     }
-    let stillPresent = false;
-    let remainingUrl = url;
+    // The authoritative check is `tab list`: if the tab is already gone
+    // (closed by the user, or a close command that reports "not found"),
+    // cleanup succeeded even when the close command returned an error.
+    let tabs: TabInfo[] | null = null;
+    let listError: string | null = null;
     try {
-      const tabs = await this.listTabs(session);
-      const found = tabs.find((tab) => tab.id === tabId);
-      if (found) {
-        stillPresent = true;
-        remainingUrl = found.url || url;
-      }
+      tabs = await this.listTabs(session);
     } catch (error: any) {
-      closeError = closeError ?? String(error?.message ?? error);
+      listError = String(error?.message ?? error);
     }
-    if (closeError || stillPresent) {
-      const error = closeError ?? `tab ${tabId} is still present after tab close`;
-      this.state.cleanupFailed = {
-        agent,
-        tabId,
-        url: remainingUrl,
-        error,
-        since: new Date().toISOString(),
-      };
-      this.state.activeTab = { agent, tabId, url: remainingUrl, title };
+    const found = tabs?.find((tab) => tab.id === tabId);
+    if (tabs && !found) {
+      this.state.activeTab = null;
+      this.state.cleanupFailed = null;
       this.runtimeTab = null;
-      this.setLastError("cleanup_failed", `failed to close tab ${tabId}: ${error}`, { tabId, url: remainingUrl, agent });
-      this.log("cleanup_failed", { agent, tabId });
-      throw this.errorFromState("cleanup_failed", `failed to close tab ${tabId}: ${error}`, {
-        agent,
-        tabId,
-        url: remainingUrl,
-        title,
-      });
+      this.saveState();
+      this.log("tab_closed", { agent, tabId });
+      return;
     }
-    // Verify absence once more and clear persisted state.
-    const tabs = await this.listTabs(session);
-    if (tabs.some((tab) => tab.id === tabId)) {
-      const error = this.errorFromState("cleanup_failed", `tab ${tabId} is still present after tab close`, {
-        agent,
-        tabId,
-        url,
-        title,
-      });
-      this.state.cleanupFailed = { agent, tabId, url, error: error.message, since: new Date().toISOString() };
-      this.state.activeTab = { agent, tabId, url, title };
-      this.runtimeTab = null;
-      this.setLastError(error.code, error.message, error.details);
-      throw error;
-    }
-    this.state.activeTab = null;
-    this.state.cleanupFailed = null;
+    const remainingUrl = found?.url || url;
+    const error =
+      closeError ??
+      listError ??
+      (tabs ? `tab ${tabId} is still present after tab close` : "could not verify tab closure");
+    this.state.cleanupFailed = {
+      agent,
+      tabId,
+      url: remainingUrl,
+      error,
+      since: new Date().toISOString(),
+    };
+    this.state.activeTab = { agent, tabId, url: remainingUrl, title };
     this.runtimeTab = null;
-    this.saveState();
-    this.log("tab_closed", { agent, tabId });
+    this.setLastError("cleanup_failed", `failed to close tab ${tabId}: ${error}`, { tabId, url: remainingUrl, agent });
+    this.log("cleanup_failed", { agent, tabId });
+    throw this.errorFromState("cleanup_failed", `failed to close tab ${tabId}: ${error}`, {
+      agent,
+      tabId,
+      url: remainingUrl,
+      title,
+    });
   }
 
   private async releaseOperation(): Promise<unknown> {
-    if (!this.state.awaitingHuman && !this.runtimeTab) {
+    // `release` also resolves a previous cleanup failure: it retries closing
+    // the recorded tab (or clears the block if the tab is already gone).
+    if (!this.state.awaitingHuman && !this.runtimeTab && !this.state.activeTab && !this.state.cleanupFailed) {
       return { ok: true, released: false };
     }
-    const held = this.state.awaitingHuman ?? this.runtimeTab!;
+    const held = this.state.awaitingHuman ?? this.runtimeTab ?? this.state.activeTab;
+    if (!held) {
+      this.state.cleanupFailed = null;
+      this.state.activeTab = null;
+      this.saveState();
+      return { ok: true, released: false, clearedCleanupFailure: true };
+    }
     const agent = held.agent;
     if (!this.isValidStoredAgent(agent)) {
       throw new BrowserWorkerError("validation_error", "stored agent name is invalid");
     }
     const session = await this.ensureSessionInitialized(agent);
-    try {
-      await this.cleanupOwnedTab(agent, session, held.tabId, held.url, held.title ?? "");
-    } catch (error) {
-      throw error;
-    }
+    await this.cleanupOwnedTab(agent, session, held.tabId, held.url, held.title ?? "");
     this.state.awaitingHuman = null;
     this.state.activeTab = null;
     this.state.cleanupFailed = null;

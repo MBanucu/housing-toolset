@@ -89,8 +89,18 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
 
     if (/^tab\s+list$/i.test(line)) {
       const state = readState();
-      for (const tab of state.tabs) {
-        outputs.push(`id=${tab.id} url=${tab.url} title=${tab.title} owner=${tab.owner}`);
+      if (state.tabs.length === 0) {
+        outputs.push("(no tabs)");
+      } else {
+        for (const tab of state.tabs) {
+          const mark = tab.id === currentTabId ? "*" : " ";
+          const marks = [tab.owner === clientName ? "yours" : undefined, tab.id === currentTabId ? "active" : undefined]
+            .filter(Boolean)
+            .join(", ");
+          outputs.push(
+            `${mark} ${tab.id} ${JSON.stringify(tab.title)} \u2014 ${tab.url}${marks ? ` (${marks})` : ""}`,
+          );
+        }
       }
       continue;
     }

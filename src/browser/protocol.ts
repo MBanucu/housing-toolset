@@ -113,6 +113,27 @@ export function parseTabList(output: string): TabInfo[] {
     const line = rawLine.trim();
     if (!line) continue;
 
+    // Real Browser MCP `tab list` output:
+    // `* 4 "Page title" — https://example.com (yours, active)`, with the
+    // numeric id, optional `[browser]` label, JSON-quoted title, em dash,
+    // URL and optional marks. `(no tabs)` and multi-browser notices do not
+    // match and yield no entries.
+    const real = /^(\*)?\s*(\d+)(?:\s+\[([^\]]+)\])?\s+("(?:[^"\\]|\\.)*")\s+\u2014\s+(.+?)(?:\s+\((yours(?:,\s*active)?|active(?:,\s*yours)?)\))?\s*$/.exec(line);
+    if (real) {
+      let title = real[4];
+      try {
+        title = JSON.parse(real[4]);
+      } catch {
+        title = real[4].replace(/^"|"$/g, "");
+      }
+      tabs.push({
+        id: real[2],
+        url: real[5],
+        title: String(title),
+      });
+      continue;
+    }
+
     const keyed = /(?:^|\s)id=(\S+)(?:\s+url=(\S+))?(?:\s+title=(.*?))?(?:\s+owner=(\S+))?$/.exec(line);
     if (keyed) {
       tabs.push({

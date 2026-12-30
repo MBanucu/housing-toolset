@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { runBrowserCommands, workerStatus } from "../../src/browser/client.ts";
+import { releaseHumanCheck, runBrowserCommands, workerStatus } from "../../src/browser/client.ts";
+import { parseTabList } from "../../src/browser/protocol.ts";
+import fs from "node:fs";
 import {
   cleanupSandbox,
   makeSandbox,
@@ -227,6 +229,53 @@ test("failed tab close yields cleanup_failed, keeps state, and blocks further op
     const log = readLog(sandbox);
     assert.equal(log.filter((entry) => entry.event === "tab_open").length, 1);
     assert.equal(readFakeState(sandbox).tabs.length, 1);
+  } finally {
+    await stopWorkerProc(proc);
+    cleanupSandbox(sandbox);
+  }
+});
+
+
+test("parseTabList reads the real Browser MCP tab list format", () => {
+  const output = [
+    '* 7 "Kleinanzeigen \\"Wohnung\\" — Karlsruhe" — https://www.kleinanzeigen.de/s-anzeige/abc/123-203-9191 (yours, active)',
+    '  8 [Chrome] "Other" — https://example.org/other (active)',
+    "Several browsers are connected; your new tabs open in Chrome. `browser list`, `browser use \"<name>\"` and `tab new --browser \"<name>\"` choose where",
+    "(no tabs)",
+  ].join("\n");
+  const tabs = parseTabList(output);
+  assert.equal(tabs.length, 2);
+  assert.deepEqual(tabs[0], {
+    id: "7",
+    url: "https://www.kleinanzeigen.de/s-anzeige/abc/123-203-9191",
+    title: 'Kleinanzeigen "Wohnung" — Karlsruhe',
+  });
+  assert.deepEqual(tabs[1], { id: "8", url: "https://example.org/other", title: "Other" });
+  assert.deepEqual(parseTabList("(no tabs)"), []);
+});
+
+test("release clears cleanup_failed once the stuck tab is gone", async () => {
+  const sandbox = makeSandbox();
+  let proc = null;
+  try {
+    proc = await startWorker(sandbox, { FAKE_MCP_FAIL_CLOSE: "1" });
+    const first = await runBrowserCommands("hermes", ["goto https://example.com/stuck", "get text"], {
+      home: sandbox.home,
+    });
+    assert.equal(first.code, "cleanup_failed");
+    assert.equal(readFakeState(sandbox).tabs.length, 1);
+
+    // Simulate Michael closing the stuck tab by hand in Chrome.
+    const fake = readFakeState(sandbox);
+    fake.tabs = [];
+    fs.writeFileSync(sandbox.stateFile, JSON.stringify(fake));
+
+    const released = await releaseHumanCheck({ home: sandbox.home });
+    assert.equal(released.ok, true, JSON.stringify(released));
+    assert.equal(released.released, true);
+    const state = readWorkerState(sandbox);
+    assert.equal(state.cleanupFailed, null);
+    assert.equal(state.activeTab, null);
   } finally {
     await stopWorkerProc(proc);
     cleanupSandbox(sandbox);

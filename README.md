@@ -53,7 +53,7 @@ Commands (prefix with `node`, or use `npm run browser --`):
 - `src/browser/cli.ts status [--json]` — show worker pid, agents, active work, owned tab, orphan tab, and last error.
 - `src/browser/cli.ts run --agent <name> [--blocked <pattern>]... [--json] -- <command lines...>` — run a batch in one owned tab. Commands also come from stdin when no `--` lines are given. The client starts the worker lazily.
 - `src/browser/cli.ts resume [--json]` — clear `awaiting_human` after Michael handled the page in Chrome.
-- `src/browser/cli.ts release [--json]` — close the `awaiting_human` tab in the same session.
+- `src/browser/cli.ts release [--json]` — close the `awaiting_human` tab in the same session, or retry a recorded `cleanup_failed` tab and clear the block once it is gone.
 - `src/browser/cli.ts stop [--json]` — stop the worker cleanly.
 
 Module API: `runBrowserCommands(agent, commands, options)` from `src/browser/index.ts` (also `workerStatus`, `stopWorker`, `releaseHumanCheck`, `resumeHumanCheck`).
