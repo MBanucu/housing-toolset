@@ -448,6 +448,18 @@ test('read-only HTTP fetch parses public pages with an injected fetch and never 
   }
   assert.equal(directChallengeFetch.calls.length, 0, 'a cuba.html URL must never be fetched');
 
+  const disallowedRedirectFetch = recordingFetch(() =>
+    response(listingHtml, { url: 'https://www.wg-gesucht.de/nachrichten.html' }),
+  );
+  await assert.rejects(
+    () => fetchListingPage(LISTING_URL, { fetchImpl: disallowedRedirectFetch.fetchImpl }),
+    (error: any) =>
+      error instanceof WgGesuchtFetchError &&
+      error.code === 'unexpected_redirect' &&
+      error.message.includes('nachrichten.html'),
+  );
+  assert.equal(disallowedRedirectFetch.calls.length, 1, 'a disallowed redirect must not be retried');
+
   const disallowedFetch = recordingFetch(() => response(listingHtml));
   for (const url of [
     'https://www.wg-gesucht.de/api/v1/offers/14491385',
@@ -542,6 +554,15 @@ test('browser-worker handoff keeps the one tab open, blocks other agents, and re
     assert.equal(readWorkerState(sandbox).awaitingHuman.tabId, '1');
     assert.equal(readFakeState(sandbox).tabs.length, 1);
 
+    // The wrong agent cannot release someone else's held tab either.
+    const wrongRelease = await releaseViaBrowserWorker('hermes', { home: sandbox.home });
+    assert.equal(wrongRelease.type, 'error');
+    if (wrongRelease.type === 'error') {
+      assert.equal(wrongRelease.code, 'human_check_owned_by_other_agent');
+    }
+    assert.equal(readWorkerState(sandbox).awaitingHuman.tabId, '1');
+    assert.equal(readFakeState(sandbox).tabs.length, 1);
+
     // Michael has not solved the check yet: resume reuses the held tab, blocks again and keeps it open.
     const stillBlocked = await resumeViaBrowserWorker('muse', { home: sandbox.home });
     assert.equal(stillBlocked.type, 'human_check_required', JSON.stringify(stillBlocked));
@@ -556,8 +577,8 @@ test('browser-worker handoff keeps the one tab open, blocks other agents, and re
     assert.equal(openBeforeRelease, 1, 'resume must not open a second tab');
     assert.equal(readLog(sandbox).filter((entry) => entry.event === 'tab_close').length, 0);
 
-    // Release closes the held tab only now.
-    const released = await releaseViaBrowserWorker({ home: sandbox.home });
+    // Release closes the held tab only now, and only for the owning agent.
+    const released = await releaseViaBrowserWorker('muse', { home: sandbox.home });
     assert.equal(released.type, 'released', JSON.stringify(released));
     if (released.type !== 'released') return;
     assert.equal(released.released, true);
@@ -590,7 +611,7 @@ test('worker read rejects invalid URLs without touching the worker', async () =>
     assert.equal(result.code, 'validation_error');
   }
 
-  const release = await releaseViaBrowserWorker({ home: '/nonexistent-housing-home' });
+  const release = await releaseViaBrowserWorker('muse', { home: '/nonexistent-housing-home' });
   assert.equal(release.type, 'error');
 });
 

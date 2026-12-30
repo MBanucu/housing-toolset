@@ -1,4 +1,5 @@
 import {
+  isValidAgentName,
   releaseHumanCheck,
   resumeHumanCheck,
   runBrowserCommands,
@@ -252,8 +253,21 @@ export async function resumeViaBrowserWorker(
  * Nothing is closed before handoff: the worker only closes its awaiting tab.
  */
 export async function releaseViaBrowserWorker(
+  agent: string,
   options: WorkerAdapterOptions = {},
 ): Promise<WorkerReleaseResult> {
+  if (!isValidAgentName(agent)) {
+    return errorResult('validation_error', `invalid agent name: ${JSON.stringify(agent)}`);
+  }
+  const status = await workerStatus({ home: options.home, start: false });
+  const awaiting = status.running ? status.awaitingHuman : null;
+  if (awaiting && awaiting.agent !== agent) {
+    return errorResult(
+      'human_check_owned_by_other_agent',
+      `the held tab belongs to ${awaiting.agent}, not ${agent}`,
+      { agent: awaiting.agent, tabId: awaiting.tabId, url: awaiting.url, title: awaiting.title },
+    );
+  }
   const result = await releaseHumanCheck(workerCallsOptions(options));
   if (!result.ok) {
     return errorResult(

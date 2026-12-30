@@ -121,6 +121,13 @@ export async function fetchWgGesuchtPage(
   if (challenge.type === 'human_check_required') {
     return { ...challenge, blockedUrl: finalUrl };
   }
+  if (finalUrl !== url && !isAllowedWgGesuchtPageUrl(finalUrl)) {
+    throw new WgGesuchtFetchError(
+      'unexpected_redirect',
+      `WG-Gesucht redirected to a URL that is not an allowed public page: ${finalUrl}`,
+      response.status ?? null,
+    );
+  }
 
   if (!response.ok || response.status < 200 || response.status >= 300) {
     throw new WgGesuchtFetchError(
