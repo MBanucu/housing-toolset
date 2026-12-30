@@ -271,19 +271,9 @@ export async function runGuardedSend(
 			{ classification: listing.cityCheck.classification, reason: listing.cityCheck.reason }
 		);
 	}
-	if (normalizeName(listing.posterName ?? '') !== normalizeName(record.recipient_name)) {
-		failPreSend(ledger, record, 'poster_mismatch', 'poster on the listing page differs from the draft recipient', actor, {
-			draftRecipient: record.recipient_name
-		});
-	}
-	if (!listing.title) {
-		failPreSend(ledger, record, 'listing_title_missing', 'listing page has no title to verify the thread', actor);
-	}
-	if (!listing.hasContactLink) {
-		failPreSend(ledger, record, 'contact_form_missing', 'listing page has no contact link', actor);
-	}
-
 	// 4. Login check from the re-read page. Nothing is clicked or changed.
+	//    Checked before the poster comparison because a logged-out page hides
+	//    the poster name.
 	if (!listing.isLoggedIn || listing.contactRequiresLogin) {
 		ledger.recordEvent(record.id, {
 			event: 'login_required',
@@ -296,6 +286,17 @@ export async function runGuardedSend(
 			'not logged in on WG-Gesucht; log in in Chrome, then send the same approved draft again',
 			{ requestId: record.id, state: record.state, isLoggedIn: listing.isLoggedIn, contactRequiresLogin: listing.contactRequiresLogin }
 		);
+	}
+	if (normalizeName(listing.posterName ?? '') !== normalizeName(record.recipient_name)) {
+		failPreSend(ledger, record, 'poster_mismatch', 'poster on the listing page differs from the draft recipient', actor, {
+			draftRecipient: record.recipient_name
+		});
+	}
+	if (!listing.title) {
+		failPreSend(ledger, record, 'listing_title_missing', 'listing page has no title to verify the thread', actor);
+	}
+	if (!listing.hasContactLink) {
+		failPreSend(ledger, record, 'contact_form_missing', 'listing page has no contact link', actor);
 	}
 
 	// 5. Open the listing in the one agent tab and check the visible page.

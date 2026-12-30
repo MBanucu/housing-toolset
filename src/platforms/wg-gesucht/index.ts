@@ -53,3 +53,25 @@ export {
   resumeViaBrowserWorker,
 } from './worker.ts';
 export type { WorkerAdapterOptions } from './worker.ts';
+
+export { verifyMessageInThreads } from './messages.ts';
+export type { MessagesVerificationInput, MessagesVerificationResult } from './messages.ts';
+
+export {
+	BLOCKED_URL_PATTERNS,
+	CONTACT_LINK_SELECTOR,
+	MESSAGES_URL,
+	MESSAGE_FIELD_SELECTOR,
+	SUBMIT_BUTTON_SELECTOR,
+	buildSendCommands,
+	detectLoginWall,
+	runGuardedSend,
+} from './send.ts';
+export type {
+	GuardedSendOptions,
+	GuardedSendResult,
+	PageReadResult,
+	SendPagePort,
+	SendWorkerPort,
+	WorkerRunResult,
+} from './send.ts';
