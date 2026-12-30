@@ -1,0 +1,14 @@
+{
+  "name": "housing-toolset",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Guarded housing listing reader and Mietangebot workflow for Michael's Jobcenter Karlsruhe search",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --test",
+    "verify": "node --test"
+  }
+}
