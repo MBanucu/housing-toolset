@@ -13,8 +13,10 @@
 // a real logged-in session. Tests use an injected worker port and saved HTML.
 // The contact link, message field and submit button selectors below were
 // checked read-only against the logged-in WG-Gesucht pages on 2026-12-30.
-// The thread markup read by `messages.ts` is still synthetic and must be
-// checked against a real logged-in thread view first.
+// The thread-page markup read by `messages.ts` was checked read-only on the
+// logged-in account on 2026-12-30. Live wiring must open the thread page
+// (`/nachricht.html?nachrichten-id=<id>`) for verification, not only the
+// conversation list at `/nachrichten.html`.
 
 import { detectHumanCheck, HUMAN_CHECK_MESSAGE, HUMAN_CHECK_URL_PATTERNS } from './human-check.ts';
 import { HousingToolsetError } from '../../core/errors.ts';
