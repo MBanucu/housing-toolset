@@ -1,28 +1,44 @@
-// Offline tests for the guarded WG-Gesucht send path (issue 6).
+// Offline tests for the guarded WG-Gesucht send path (issue 6, single batch).
 // No network, no real browser, no real account. The browser worker and the
-// page reads are injected fakes; the ledger is a temporary state directory.
+// listing page read are injected fakes; the ledger is a temporary state
+// directory. Tests also run the real worker against the fake Browser MCP
+// daemon to prove one batch, one tab open/close, the list -> thread page
+// navigation and the bounded verification payload from the same tab.
 
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { HousingToolsetError, isHousingToolsetError } from '../../src/core/errors.ts';
 import { HousingLedger, type RequestRecord } from '../../src/core/ledger.ts';
-import { verifyMessageInThreads } from '../../src/platforms/wg-gesucht/messages.ts';
+import {
+	parseThreadVerificationPayload,
+	verifyMessageInThreads,
+	verifyThreadPayload
+} from '../../src/platforms/wg-gesucht/messages.ts';
+import { createWorkerPort } from '../../src/platforms/wg-gesucht/live.ts';
 import {
 	CONTACT_LINK_SELECTOR,
 	MESSAGES_URL,
 	MESSAGE_FIELD_SELECTOR,
+	OPEN_THREAD_MARKER,
+	PRE_SEND_GUARD_MARKER,
 	SUBMIT_BUTTON_SELECTOR,
+	THREAD_NOT_FOUND_MARKER,
+	THREAD_VERIFICATION_EVAL_COMMAND,
+	buildOpenThreadCommand,
+	buildPreSendGuardCommand,
 	buildSendCommands,
+	isLoginGateFailure,
 	runGuardedSend,
 	type PageReadResult,
 	type SendPagePort,
 	type SendWorkerPort,
 	type WorkerRunResult
 } from '../../src/platforms/wg-gesucht/send.ts';
+import { cleanupSandbox, makeSandbox, readFakeState, readLog, startWorker, stopWorkerProc } from '../browser/helpers.ts';
 
 const ROOT = join(import.meta.dirname, '..', '..');
 const LISTING_FIXTURE = readFileSync(join(ROOT, 'fixtures', 'wg-gesucht', 'listing-weststadt.html'), 'utf8');
@@ -43,10 +59,15 @@ const MESSAGE = [
 ].join('\n');
 const SECRET_SENTINEL = 'SECRET-CSRF-VALUE-123';
 const SENT_AT = '30.12.2026';
+const CONVERSATION_ID = '123450007';
+const MESSAGE_ID = '900000042';
 
 function loggedInListing(html = LISTING_FIXTURE): string {
 	let out = html.replace("var logged_in = '';", "var logged_in = '12345';");
-	out = out.replace(' class="wgg-btn wgg-btn-primary wgg-btn-sm wgg-btn-xs-block wgg-btn-sm-block wgg-btn-md-block wgg-btn-lg-block auth_required"', ' class="wgg-btn wgg-btn-primary wgg-btn-sm wgg-btn-xs-block wgg-btn-sm-block wgg-btn-md-block wgg-btn-lg-block"');
+	out = out.replace(
+		' class="wgg-btn wgg-btn-primary wgg-btn-sm wgg-btn-xs-block wgg-btn-sm-block wgg-btn-md-block wgg-btn-lg-block auth_required"',
+		' class="wgg-btn wgg-btn-primary wgg-btn-sm wgg-btn-xs-block wgg-btn-sm-block wgg-btn-md-block wgg-btn-lg-block"'
+	);
 	out = out.replace(
 		'<br>\n              Private:r Nutzer:in',
 		`<meta name="csrf-token" content="${SECRET_SENTINEL}">\n              <div class="user-name">${RECIPIENT}</div>\n              <br>\n              Private:r Nutzer:in`
@@ -77,8 +98,8 @@ function messagesPage(
 		return '<html><head><title>Nachrichten</title></head><body><div id="messages_container"></div></body></html>';
 	}
 	const main = threads[0];
-	const conv = main.conversationId ?? '123450007';
-	const msgId = main.messageId ?? '900000042';
+	const conv = main.conversationId ?? CONVERSATION_ID;
+	const msgId = main.messageId ?? MESSAGE_ID;
 	const recipient = escapeHtml(main.recipient ?? RECIPIENT);
 	const title = escapeHtml(main.title ?? LISTING_TITLE);
 	const msg = main.message ?? MESSAGE;
@@ -103,37 +124,69 @@ function messagesPage(
 </body></html>`;
 }
 
-type BatchKind = 'open' | 'send' | 'verify' | 'other';
+type ThreadPayloadSpec = {
+	conversationId?: string;
+	recipient?: string;
+	title?: string;
+	adCardText?: string | null;
+	messages?: Array<{ id?: string | null; text?: string; timestamp?: string }>;
+};
 
-function batchKind(commands: string[]): BatchKind {
-	if (commands.some((line) => line.startsWith(`click ${JSON.stringify(CONTACT_LINK_SELECTOR)}`))) return 'send';
-	if (commands.some((line) => line.startsWith('goto ')) && commands.some((line) => line.includes('nachrichten.html'))) {
-		return 'verify';
-	}
-	if (commands.some((line) => line.startsWith('goto '))) return 'open';
-	return 'other';
+// Mirrors the bounded payload returned by THREAD_VERIFICATION_EVAL_COMMAND
+// from the open thread page in the same tab.
+function threadPayload(spec: ThreadPayloadSpec = {}): Record<string, unknown> {
+	const conversationId = spec.conversationId ?? CONVERSATION_ID;
+	const title = spec.title ?? LISTING_TITLE;
+	const recipient = spec.recipient ?? RECIPIENT;
+	const adCardText = spec.adCardText === undefined ? `${title} Anzeige ${recipient}` : spec.adCardText;
+	const messages = (
+		spec.messages ?? [{ id: MESSAGE_ID, text: MESSAGE, timestamp: SENT_AT }]
+	).map((entry) => ({
+		id: entry.id === undefined ? MESSAGE_ID : entry.id,
+		text: entry.text ?? MESSAGE,
+		timestamp: entry.timestamp ?? SENT_AT
+	}));
+	return { conversationId, title, adCardText, messages };
 }
 
-function makeWorker(overrides: Partial<Record<BatchKind, WorkerRunResult>> = {}) {
-	const calls: Array<{ kind: BatchKind; commands: string[]; agent: string; blocked: string[] }> = [];
+function payloadJson(spec: ThreadPayloadSpec = {}): string {
+	return JSON.stringify(threadPayload(spec));
+}
+
+const DEFAULT_PAYLOAD = payloadJson();
+
+function makeWorker(overrides: { result?: WorkerRunResult; verificationOutput?: string | null } = {}) {
+	const calls: Array<{ commands: string[]; agent: string; blocked: string[] }> = [];
 	const worker: SendWorkerPort = {
 		async run(agent, commands, options) {
-			const kind = batchKind(commands);
-			calls.push({ kind, commands: [...commands], agent, blocked: options.blockedUrlPatterns ?? [] });
-			return overrides[kind] ?? { ok: true, output: '' };
+			calls.push({ commands: [...commands], agent, blocked: options.blockedUrlPatterns ?? [] });
+			if (overrides.result) return overrides.result;
+			const outputs = [
+				`navigated to ${LISTING_URL}`,
+				'contact_ready',
+				`clicked ${CONTACT_LINK_SELECTOR}`,
+				'waited',
+				`filled ${MESSAGE_FIELD_SELECTOR}`,
+				`clicked ${SUBMIT_BUTTON_SELECTOR}`,
+				'waited',
+				`navigated to ${MESSAGES_URL}`,
+				'waited',
+				'opened thread',
+				'waited'
+			];
+			if (overrides.verificationOutput !== null) {
+				outputs.push(overrides.verificationOutput ?? DEFAULT_PAYLOAD);
+			}
+			return { ok: true, outputs };
 		}
 	};
-	const sends = () => calls.filter((call) => call.kind === 'send');
-	return { worker, calls, sends };
+	return { worker, calls };
 }
 
-function makePages(listing: PageReadResult, messages: PageReadResult): SendPagePort {
+function makePages(listing: PageReadResult): SendPagePort {
 	return {
 		async readListingHtml() {
 			return listing;
-		},
-		async readMessagesHtml() {
-			return messages;
 		}
 	};
 }
@@ -158,13 +211,13 @@ function seed(options: { state?: 'prepared' | 'approved'; messageText?: string; 
 			purpose: 'mietangebot',
 			messageText: options.messageText ?? MESSAGE
 		},
-		{ actor: 'freebuff-26' }
+		{ actor: 'freebuff-27' }
 	);
 	let record = prepared.request;
 	if ((options.state ?? 'approved') === 'approved') {
 		record = ledger.approve(
 			prepared.request.id,
-			{ approvalRef: 'msg-52', approver: 'michael', messageSha256: prepared.request.message_sha256 },
+			{ approvalRef: 'room-messages-3408-3434', approver: 'michael', messageSha256: prepared.request.message_sha256 },
 			{ actor: 'michael' }
 		);
 	}
@@ -195,57 +248,74 @@ function auditJson(ledger: HousingLedger, id: string): string {
 	return JSON.stringify(ledger.auditEvents(id));
 }
 
-test('happy path: approved draft is filled, sent, then verified in the messages page', async () => {
+test('happy path: guard, send and thread verification run in exactly one worker batch', async () => {
 	const h = seed();
 	try {
-		const { worker, calls, sends } = makeWorker();
+		const { worker, calls } = makeWorker();
 		const result = await runGuardedSend(h.ledger, h.id, {
-			agent: 'freebuff-26',
-			approvalRef: 'msg-52',
-			actor: 'freebuff-26',
+			agent: 'freebuff-27',
+			approvalRef: 'room-messages-3408-3434',
+			actor: 'freebuff-27',
 			worker,
-			pages: makePages(
-				{ status: 200, html: loggedInListing() },
-				{ status: 200, html: messagesPage([{ conversationId: '123450007', messageId: '900000042' }]) }
-			)
+			pages: makePages({ status: 200, html: loggedInListing() })
 		});
 
 		assert.equal(result.ok, true);
 		assert.equal(result.status, 'verified');
-		assert.equal(result.threadUrl, 'https://www.wg-gesucht.de/nachricht.html?nachrichten-id=123450007');
-		assert.equal(result.conversationId, '123450007');
-		assert.equal(result.messageId, '900000042');
+		assert.equal(result.threadUrl, `https://www.wg-gesucht.de/nachricht.html?nachrichten-id=${CONVERSATION_ID}`);
+		assert.equal(result.conversationId, CONVERSATION_ID);
+		assert.equal(result.messageId, MESSAGE_ID);
 		assert.equal(result.messageTimestamp, SENT_AT);
 		assert.equal(result.title, LISTING_TITLE);
 
 		const record = h.ledger.get(h.id)!;
 		assert.equal(record.state, 'verified');
 		assert.equal(record.verified_thread_url, result.threadUrl);
-		assert.equal(record.conversation_id, '123450007');
-		assert.equal(record.platform_message_id, '900000042');
+		assert.equal(record.conversation_id, CONVERSATION_ID);
+		assert.equal(record.platform_message_id, MESSAGE_ID);
 		assert.equal(record.sent_at, SENT_AT);
 
 		const events = h.ledger.auditEvents(h.id).map((event) => event.event);
 		assert.deepEqual(events, ['prepared', 'approved', 'send_started', 'send_clicked', 'sent', 'verified']);
 
-		// Same agent and one submit batch; the message text is passed as exact JSON.
-		assert.deepEqual([...new Set(calls.map((call) => call.agent))], ['freebuff-26']);
-		assert.equal(sends().length, 1);
-		assert.deepEqual(sends()[0].commands, buildSendCommands(LISTING_URL, MESSAGE));
-		assert.ok(sends()[0].commands.includes('wait 3000'));
-		assert.ok(sends()[0].commands.includes(`fill ${JSON.stringify(MESSAGE_FIELD_SELECTOR)} ${JSON.stringify(MESSAGE)}`));
-		assert.ok(sends()[0].commands.includes(`click ${JSON.stringify(SUBMIT_BUTTON_SELECTOR)}`));
-		assert.ok(!sends()[0].commands.some((line) => line.startsWith('type ')));
-		const open = calls.find((call) => call.kind === 'open')!;
-		assert.deepEqual(open.commands, [`goto ${LISTING_URL}`, 'get text']);
-		const verify = calls.find((call) => call.kind === 'verify')!;
-		assert.equal(verify.commands[0], `goto ${MESSAGES_URL}`);
-		for (const call of calls) {
-			assert.ok(call.blocked.includes('cuba.html'));
-			for (const line of call.commands) {
-				assert.doesNotMatch(line, /\/api\/|qs\.php|nachricht-senden\.html|userdata\.php/i);
-				assert.doesNotMatch(line, /csrf|token|cookie/i);
-			}
+		// Exactly one worker batch, same agent, exact approved text, one tab.
+		assert.equal(calls.length, 1);
+		assert.equal(calls[0].agent, 'freebuff-27');
+		assert.deepEqual(calls[0].commands, buildSendCommands(LISTING_URL, MESSAGE, RECIPIENT, LISTING_TITLE));
+
+		const commands = calls[0].commands;
+		assert.equal(commands[0], `goto ${LISTING_URL}`);
+		assert.equal(commands[1], buildPreSendGuardCommand(RECIPIENT));
+		assert.ok(commands[1].includes(PRE_SEND_GUARD_MARKER));
+		assert.ok(commands[1].includes(JSON.stringify(RECIPIENT.toLowerCase())));
+		assert.equal(commands[2], `click ${JSON.stringify(CONTACT_LINK_SELECTOR)}`);
+		assert.equal(commands[3], 'wait 3000');
+		assert.equal(commands[4], `fill ${JSON.stringify(MESSAGE_FIELD_SELECTOR)} ${JSON.stringify(MESSAGE)}`);
+		assert.equal(commands[5], `click ${JSON.stringify(SUBMIT_BUTTON_SELECTOR)}`);
+		assert.equal(commands[6], 'wait 3000');
+		assert.equal(commands[7], `goto ${MESSAGES_URL}`);
+		assert.equal(commands[8], 'wait 3500');
+		assert.equal(commands[9], buildOpenThreadCommand(LISTING_TITLE));
+		assert.ok(commands[9].includes(OPEN_THREAD_MARKER));
+		assert.ok(commands[9].includes('div.panel-body[data-conversation_id]'));
+		assert.ok(commands[9].includes('.conversations_list_ad_title'));
+		assert.ok(commands[9].includes('/nachricht.html'));
+		assert.ok(commands[9].includes(THREAD_NOT_FOUND_MARKER));
+		assert.equal(commands[10], 'wait 3500');
+		assert.equal(commands[11], THREAD_VERIFICATION_EVAL_COMMAND);
+		assert.ok(commands[11].includes('#conversation_id'));
+		assert.ok(commands[11].includes('.conversation_ad_card_title'));
+		assert.ok(commands[11].includes('my_message'));
+		assert.ok(commands[11].includes('.message_text'));
+		assert.ok(commands[11].includes('#message_timestamp'));
+		assert.equal(commands.filter((line) => line === `goto ${MESSAGES_URL}`).length, 1);
+		assert.ok(!commands.some((line) => line === 'goto https://www.wg-gesucht.de/nachrichten.html' && line.includes('nachricht.html?')));
+		assert.ok(!commands.some((line) => line.startsWith('type ')));
+
+		assert.ok(calls[0].blocked.includes('cuba.html'));
+		for (const line of commands) {
+			assert.doesNotMatch(line, /\/api\/|qs\.php|nachricht-senden\.html|userdata\.php/i);
+			assert.doesNotMatch(line, /csrf|token|cookie/i);
 		}
 		assert.ok(!auditJson(h.ledger, h.id).includes(SECRET_SENTINEL));
 	} finally {
@@ -253,56 +323,126 @@ test('happy path: approved draft is filled, sent, then verified in the messages 
 	}
 });
 
+test('thread payload decoding accepts compact JSON, trace-prefixed JSON and JSON-encoded strings, and rejects truncation', async () => {
+	const payload = threadPayload();
+	const decoded = parseThreadVerificationPayload(JSON.stringify(payload));
+	assert.ok(decoded);
+	assert.equal(decoded.conversationId, CONVERSATION_ID);
+	assert.equal(decoded.title, LISTING_TITLE);
+	assert.equal(decoded.messages.length, 1);
+	assert.equal(decoded.messages[0].id, MESSAGE_ID);
+
+	// Real worker output prefixes the daemon payload with a `✓ eval ...` trace
+	// line. The parser must accept that shape as well as raw compact JSON.
+	const tracePrefixed = `✓ ${THREAD_VERIFICATION_EVAL_COMMAND}\n${JSON.stringify(payload)}`;
+	const decodedTrace = parseThreadVerificationPayload(tracePrefixed);
+	assert.ok(decodedTrace);
+	assert.equal(decodedTrace.conversationId, CONVERSATION_ID);
+	assert.equal(decodedTrace.messages[0].text, MESSAGE);
+
+	// If the eval returned a string, compactJson gives a JSON-encoded string
+	// that decodes to the JSON object string.
+	const doubleEncoded = JSON.stringify(JSON.stringify(payload));
+	const decodedDouble = parseThreadVerificationPayload(doubleEncoded);
+	assert.ok(decodedDouble);
+	assert.equal(decodedDouble.title, LISTING_TITLE);
+
+	// A truncated payload (daemon 10,000-character cap) never verifies, even
+	// when the trace line is present.
+	const truncated = JSON.stringify(payload).slice(0, 40);
+	assert.equal(parseThreadVerificationPayload(truncated), null);
+	assert.equal(parseThreadVerificationPayload(`✓ ${THREAD_VERIFICATION_EVAL_COMMAND}\n${truncated}`), null);
+	assert.equal(parseThreadVerificationPayload(''), null);
+	assert.equal(
+		verifyThreadPayload(parseThreadVerificationPayload('{}')!, {
+			recipientName: RECIPIENT,
+			listingTitle: LISTING_TITLE,
+			messageText: MESSAGE
+		}).reason,
+		'empty_page'
+	);
+
+	const h = seed();
+	try {
+		const { worker } = makeWorker({ verificationOutput: doubleEncoded });
+		const result = await runGuardedSend(h.ledger, h.id, {
+			agent: 'freebuff-27',
+			worker,
+			pages: makePages({ status: 200, html: loggedInListing() })
+		});
+		assert.equal(result.status, 'verified');
+		assert.equal(result.messageId, MESSAGE_ID);
+	} finally {
+		h.cleanup();
+	}
+
+	const cut = seed();
+	try {
+		const { worker } = makeWorker({ verificationOutput: truncated });
+		const error = await expectError(
+			() =>
+				runGuardedSend(cut.ledger, cut.id, {
+					agent: 'freebuff-27',
+					worker,
+					pages: makePages({ status: 200, html: loggedInListing() })
+				}),
+			'sent_unverified'
+		);
+		assert.equal(error.details.reason, 'verification_payload_invalid');
+		assert.equal(cut.ledger.get(cut.id)!.state, 'sent_unverified');
+	} finally {
+		cut.cleanup();
+	}
+});
+
 test('send click appears to succeed but the thread is missing: sent_unverified, no retry', async () => {
 	const h = seed();
 	try {
-		const { worker, calls, sends } = makeWorker();
+		const { worker, calls } = makeWorker({ verificationOutput: payloadJson({ messages: [] }) });
 		const error = await expectError(
 			() =>
 				runGuardedSend(h.ledger, h.id, {
-					agent: 'freebuff-26',
+					agent: 'freebuff-27',
 					worker,
-					pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([]) })
+					pages: makePages({ status: 200, html: loggedInListing() })
 				}),
 			'sent_unverified'
 		);
 		assert.equal(error.details.state, 'sent_unverified');
+		assert.equal(error.details.reason, 'message_text_not_found');
 		assert.equal(h.ledger.get(h.id)!.state, 'sent_unverified');
-		assert.equal(sends().length, 1);
+		assert.equal(calls.length, 1);
 		const events = h.ledger.auditEvents(h.id).map((event) => event.event);
 		assert.deepEqual(events, ['prepared', 'approved', 'send_started', 'send_clicked', 'sent_unverified']);
 
 		// A second call is refused before any browser command.
-		const before = calls.length;
 		await expectError(
 			() =>
 				runGuardedSend(h.ledger, h.id, {
-					agent: 'freebuff-26',
+					agent: 'freebuff-27',
 					worker,
-					pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([]) })
+					pages: makePages({ status: 200, html: loggedInListing() })
 				}),
 			'invalid_transition'
 		);
-		assert.equal(calls.length, before);
-		assert.equal(sends().length, 1);
+		assert.equal(calls.length, 1);
 	} finally {
 		h.cleanup();
 	}
 });
 
-test('thread with a different message text or no timestamp does not verify', async () => {
+test('thread payload with a different message text, no timestamp or missing output does not verify', async () => {
 	const otherText = seed();
 	try {
-		const { worker } = makeWorker();
+		const { worker } = makeWorker({
+			verificationOutput: payloadJson({ messages: [{ text: `${MESSAGE}\nPS: anders` }] })
+		});
 		await expectError(
 			() =>
 				runGuardedSend(otherText.ledger, otherText.id, {
-					agent: 'freebuff-26',
+					agent: 'freebuff-27',
 					worker,
-					pages: makePages(
-						{ status: 200, html: loggedInListing() },
-						{ status: 200, html: messagesPage([{ message: `${MESSAGE}\nPS: anders` }]) }
-					)
+					pages: makePages({ status: 200, html: loggedInListing() })
 				}),
 			'sent_unverified'
 		);
@@ -313,16 +453,15 @@ test('thread with a different message text or no timestamp does not verify', asy
 
 	const noTimestamp = seed();
 	try {
-		const { worker } = makeWorker();
+		const { worker } = makeWorker({
+			verificationOutput: payloadJson({ messages: [{ timestamp: '' }] })
+		});
 		const error = await expectError(
 			() =>
 				runGuardedSend(noTimestamp.ledger, noTimestamp.id, {
-					agent: 'freebuff-26',
+					agent: 'freebuff-27',
 					worker,
-					pages: makePages(
-						{ status: 200, html: loggedInListing() },
-						{ status: 200, html: messagesPage([{ sentAt: null }]) }
-					)
+					pages: makePages({ status: 200, html: loggedInListing() })
 				}),
 			'sent_unverified'
 		);
@@ -331,153 +470,132 @@ test('thread with a different message text or no timestamp does not verify', asy
 	} finally {
 		noTimestamp.cleanup();
 	}
-});
 
-test('unapproved, mismatched approval, wrong hash and duplicate send refuse before any browser command', async () => {
-	// Prepared draft: refused.
-	const prepared = seed({ state: 'prepared' });
+	const missing = seed();
 	try {
-		const { worker, calls } = makeWorker();
-		await expectError(
-			() =>
-				runGuardedSend(prepared.ledger, prepared.id, {
-					agent: 'freebuff-26',
-					worker,
-					pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([]) })
-				}),
-			'invalid_transition'
-		);
-		assert.equal(calls.length, 0);
-		assert.equal(prepared.ledger.get(prepared.id)!.state, 'prepared');
-	} finally {
-		prepared.cleanup();
-	}
-
-	// Wrong approval reference and a tampered message hash: refused, no browser.
-	const approved = seed();
-	try {
-		const { worker, calls } = makeWorker();
-		await expectError(
-			() =>
-				runGuardedSend(approved.ledger, approved.id, {
-					agent: 'freebuff-26',
-					approvalRef: 'msg-99',
-					worker,
-					pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([]) })
-				}),
-			'approval_mismatch'
-		);
-		assert.equal(calls.length, 0);
-		assert.equal(approved.ledger.get(approved.id)!.state, 'approved');
-
-		const raw = new DatabaseSync(approved.ledger.dbPath);
-		raw.prepare('UPDATE requests SET message_text = ? WHERE id = ?').run(`${MESSAGE} (changed)`, approved.id);
-		raw.close();
-		await expectError(
-			() =>
-				runGuardedSend(approved.ledger, approved.id, {
-					agent: 'freebuff-26',
-					worker,
-					pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([]) })
-				}),
-			'approval_mismatch'
-		);
-		assert.equal(calls.length, 0);
-	} finally {
-		approved.cleanup();
-	}
-
-	// Duplicate send after a verified send never clicks again.
-	const done = seed();
-	try {
-		const { worker, calls, sends } = makeWorker();
-		await runGuardedSend(done.ledger, done.id, {
-			agent: 'freebuff-26',
-			worker,
-			pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([{}]) })
-		});
-		const before = calls.length;
-		await expectError(
-			() =>
-				runGuardedSend(done.ledger, done.id, {
-					agent: 'freebuff-26',
-					worker,
-					pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([{}]) })
-				}),
-			'invalid_transition'
-		);
-		assert.equal(calls.length, before);
-		assert.equal(sends().length, 1);
-	} finally {
-		done.cleanup();
-	}
-});
-
-test('logged-out listing or login wall: login_required, no click, state stays approved', async () => {
-	// Logged-out re-read page.
-	const loggedOut = seed();
-	try {
-		const { worker, calls } = makeWorker();
+		const { worker, calls } = makeWorker({ verificationOutput: null });
 		const error = await expectError(
 			() =>
-				runGuardedSend(loggedOut.ledger, loggedOut.id, {
-					agent: 'freebuff-26',
+				runGuardedSend(missing.ledger, missing.id, {
+					agent: 'freebuff-27',
 					worker,
-					pages: makePages({ status: 200, html: LISTING_FIXTURE }, { status: 200, html: messagesPage([]) })
+					pages: makePages({ status: 200, html: loggedInListing() })
+				}),
+			'sent_unverified'
+		);
+		assert.equal(error.details.reason, 'verification_payload_invalid');
+		assert.equal(calls.length, 1);
+		assert.equal(missing.ledger.get(missing.id)!.state, 'sent_unverified');
+	} finally {
+		missing.cleanup();
+	}
+});
+
+test('pre-click guard failure keeps the draft approved and can be retried after login', async () => {
+	const h = seed();
+	try {
+		const gate = makeWorker({
+			result: { ok: false, code: 'tool_error', message: `Error: ${PRE_SEND_GUARD_MARKER}` }
+		});
+		const error = await expectError(
+			() =>
+				runGuardedSend(h.ledger, h.id, {
+					agent: 'freebuff-27',
+					worker: gate.worker,
+					pages: makePages({ status: 200, html: LISTING_FIXTURE }),
+					listingCheck: 'public'
 				}),
 			'login_required'
 		);
 		assert.equal(error.details.state, 'approved');
-		assert.equal(calls.length, 0);
-		assert.equal(loggedOut.ledger.get(loggedOut.id)!.state, 'approved');
-		const audit = loggedOut.ledger.auditEvents(loggedOut.id);
-		assert.equal(audit.at(-1)?.event, 'login_required');
-	} finally {
-		loggedOut.cleanup();
-	}
+		assert.equal(gate.calls.length, 1);
+		assert.ok(isLoginGateFailure({ ok: false, code: 'tool_error', message: `Error: ${PRE_SEND_GUARD_MARKER}` }));
+		assert.equal(h.ledger.get(h.id)!.state, 'approved');
+		const events = h.ledger.auditEvents(h.id).map((event) => event.event);
+		assert.deepEqual(events, ['prepared', 'approved', 'send_started', 'login_required']);
+		assert.equal(h.ledger.get(h.id)!.last_error, null);
 
-	// Page read says logged in, but the browser page shows a login wall.
-	const wall = seed();
-	try {
-		const { worker, calls, sends } = makeWorker({
-			open: { ok: true, output: 'Nachricht senden\nBitte melde dich an, um eine Nachricht zu senden.' }
+		// After login the same approved draft and hash can be sent again in one
+		// new batch; no new draft is created.
+		const ok = makeWorker();
+		const result = await runGuardedSend(h.ledger, h.id, {
+			agent: 'freebuff-27',
+			worker: ok.worker,
+			pages: makePages({ status: 200, html: LISTING_FIXTURE }),
+			listingCheck: 'public'
 		});
-		await expectError(
-			() =>
-				runGuardedSend(wall.ledger, wall.id, {
-					agent: 'freebuff-26',
-					worker,
-					pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([]) })
-				}),
-			'login_required'
-		);
-		assert.equal(sends().length, 0);
-		assert.equal(wall.ledger.get(wall.id)!.state, 'approved');
+		assert.equal(result.status, 'verified');
+		assert.equal(ok.calls.length, 1);
+		assert.equal(h.ledger.list().length, 1);
 	} finally {
-		wall.cleanup();
+		h.cleanup();
 	}
 });
 
-test('human check page: human_check_required, no click, audit event, no retry', async () => {
+test('public listing check mode: the batch pre-click guard is the login and recipient gate', async () => {
+	// Public (logged-out) listing HTML hides the poster name and has the
+	// contact link; public mode still checks liveness, listing id, city, title
+	// and contact link, then runs one batch where the guard checks the logged-in
+	// contact box and recipient.
+	const h = seed();
+	try {
+		const { worker, calls } = makeWorker();
+		const result = await runGuardedSend(h.ledger, h.id, {
+			agent: 'freebuff-27',
+			worker,
+			pages: makePages({ status: 200, html: LISTING_FIXTURE }),
+			listingCheck: 'public'
+		});
+		assert.equal(result.status, 'verified');
+		assert.equal(calls.length, 1);
+	} finally {
+		h.cleanup();
+	}
+
+	// Public listing gone: still stops before any browser batch.
+	const gone = seed();
+	try {
+		const { worker, calls } = makeWorker();
+		const error = await expectError(
+			() =>
+				runGuardedSend(gone.ledger, gone.id, {
+					agent: 'freebuff-27',
+					worker,
+					pages: makePages({ status: 200, html: `${LISTING_FIXTURE}<p>Diese Anzeige ist nicht mehr verfügbar.</p>` }),
+					listingCheck: 'public'
+				}),
+			'pre_send_check_failed'
+		);
+		assert.equal(error.details.check, 'listing_gone');
+		assert.equal(error.details.state, 'approved');
+		assert.equal(calls.length, 0);
+		assert.equal(gone.ledger.get(gone.id)!.state, 'approved');
+		const audit = gone.ledger.auditEvents(gone.id);
+		assert.equal(audit.at(-1)?.event, 'pre_send_check_failed');
+	} finally {
+		gone.cleanup();
+	}
+});
+
+test('human check page: human_check_required, audit event, terminal sent_unverified in the batch, no retry', async () => {
 	const cubaUrl = 'https://www.wg-gesucht.de/cuba.html?page=/wg-zimmer-in-Karlsruhe-Weststadt.14491385.html';
 
 	// Challenge on the re-read listing page: no browser command.
 	const reread = seed();
 	try {
-		const { worker, calls, sends } = makeWorker();
+		const { worker, calls } = makeWorker();
 		const error = await expectError(
 			() =>
 				runGuardedSend(reread.ledger, reread.id, {
-					agent: 'freebuff-26',
+					agent: 'freebuff-27',
 					worker,
-					pages: makePages({ status: 200, html: CUBA_FIXTURE }, { status: 200, html: messagesPage([]) })
+					pages: makePages({ status: 200, html: CUBA_FIXTURE })
 				}),
 			'human_check_required'
 		);
 		assert.equal(error.details.state, 'approved');
 		assert.equal(error.details.blockedUrl, LISTING_URL);
 		assert.equal(calls.length, 0);
-		assert.equal(sends().length, 0);
 		assert.equal(reread.ledger.get(reread.id)!.state, 'approved');
 		const human = reread.ledger.auditEvents(reread.id).filter((event) => event.event === 'human_check');
 		assert.equal(human.length, 1);
@@ -485,73 +603,44 @@ test('human check page: human_check_required, no click, audit event, no retry', 
 		reread.cleanup();
 	}
 
-	// Challenge when the worker opens the listing: no click, state stays approved.
-	const opened = seed();
+	// Challenge during the single batch: terminal sent_unverified, no retry.
+	const inBatch = seed();
 	try {
-		const { worker, calls, sends } = makeWorker({
-			open: { ok: false, code: 'human_check_required', exitCode: 5, url: cubaUrl, title: 'CUBA human verification' }
+		const { worker, calls } = makeWorker({
+			result: { ok: false, code: 'human_check_required', exitCode: 5, url: cubaUrl, title: 'CUBA human verification' }
 		});
 		const error = await expectError(
 			() =>
-				runGuardedSend(opened.ledger, opened.id, {
-					agent: 'freebuff-26',
+				runGuardedSend(inBatch.ledger, inBatch.id, {
+					agent: 'freebuff-27',
 					worker,
-					pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([]) })
-				}),
-			'human_check_required'
-		);
-		assert.equal(error.details.blockedUrl, cubaUrl);
-		assert.equal(error.details.pageTitle, 'CUBA human verification');
-		assert.equal(calls.length, 1);
-		assert.equal(sends().length, 0);
-		assert.equal(opened.ledger.get(opened.id)!.state, 'approved');
-		const human = opened.ledger.auditEvents(opened.id).filter((event) => event.event === 'human_check');
-		assert.equal(human.length, 1);
-		assert.equal(JSON.parse(human[0].metadata).blockedUrl, cubaUrl);
-		assert.equal(JSON.parse(human[0].metadata).blockedTab, undefined);
-	} finally {
-		opened.cleanup();
-	}
-
-	// Challenge during the send batch: terminal sent_unverified, no retry.
-	const afterClick = seed();
-	try {
-		const { worker, calls, sends } = makeWorker({
-			send: { ok: false, code: 'human_check_required', exitCode: 5, url: cubaUrl, title: 'CUBA human verification' }
-		});
-		const error = await expectError(
-			() =>
-				runGuardedSend(afterClick.ledger, afterClick.id, {
-					agent: 'freebuff-26',
-					worker,
-					pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([]) })
+					pages: makePages({ status: 200, html: loggedInListing() })
 				}),
 			'human_check_required'
 		);
 		assert.equal(error.details.blockedUrl, cubaUrl);
 		assert.equal(error.details.pageTitle, 'CUBA human verification');
 		assert.equal(error.details.state, 'sent_unverified');
-		assert.equal(afterClick.ledger.get(afterClick.id)!.state, 'sent_unverified');
-		assert.equal(sends().length, 1);
-		assert.equal(afterClick.ledger.auditEvents(afterClick.id).filter((event) => event.event === 'human_check').length, 1);
-		const before = calls.length;
+		assert.equal(inBatch.ledger.get(inBatch.id)!.state, 'sent_unverified');
+		assert.equal(calls.length, 1);
+		assert.equal(inBatch.ledger.auditEvents(inBatch.id).filter((event) => event.event === 'human_check').length, 1);
+
 		await expectError(
 			() =>
-				runGuardedSend(afterClick.ledger, afterClick.id, {
-					agent: 'freebuff-26',
+				runGuardedSend(inBatch.ledger, inBatch.id, {
+					agent: 'freebuff-27',
 					worker,
-					pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([]) })
+					pages: makePages({ status: 200, html: loggedInListing() })
 				}),
 			'invalid_transition'
 		);
-		assert.equal(calls.length, before);
-		assert.equal(sends().length, 1);
+		assert.equal(calls.length, 1);
 	} finally {
-		afterClick.cleanup();
+		inBatch.cleanup();
 	}
 });
 
-test('listing gone, other city, wrong host, other listing and poster mismatch stop before any browser command', async () => {
+test('listing gone, other city, wrong host, other listing and poster mismatch stop before any browser batch', async () => {
 	const cases: Array<{
 		name: string;
 		check: string;
@@ -604,13 +693,14 @@ test('listing gone, other city, wrong host, other listing and poster mismatch st
 			const error = await expectError(
 				() =>
 					runGuardedSend(h.ledger, h.id, {
-						agent: 'freebuff-26',
+						agent: 'freebuff-27',
 						worker,
-						pages: makePages(entry.listing, { status: 200, html: messagesPage([]) })
+						pages: makePages(entry.listing)
 					}),
 				'pre_send_check_failed'
 			);
 			assert.equal(error.details.check, entry.check, entry.name);
+			assert.equal(error.details.state, 'approved', entry.name);
 			assert.equal(calls.length, 0, `${entry.name}: no browser command`);
 			const record = h.ledger.get(h.id)!;
 			assert.equal(record.state, 'approved', entry.name);
@@ -623,44 +713,124 @@ test('listing gone, other city, wrong host, other listing and poster mismatch st
 	}
 });
 
-test('worker error before send fails the request; error in the send batch is uncertain', async () => {
-	const openFail = seed();
+test('logged-out listing in logged-in mode: login_required, no browser batch, state stays approved', async () => {
+	const h = seed();
 	try {
-		const { worker, sends } = makeWorker({ open: { ok: false, code: 'tool_error', message: 'browser worker unavailable' } });
+		const { worker, calls } = makeWorker();
 		const error = await expectError(
 			() =>
-				runGuardedSend(openFail.ledger, openFail.id, {
-					agent: 'freebuff-26',
+				runGuardedSend(h.ledger, h.id, {
+					agent: 'freebuff-27',
 					worker,
-					pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([]) })
+					pages: makePages({ status: 200, html: LISTING_FIXTURE })
 				}),
-			'send_failed'
+			'login_required'
 		);
-		assert.equal(error.details.state, 'failed');
-		assert.equal(sends().length, 0);
-		assert.equal(openFail.ledger.get(openFail.id)!.state, 'failed');
+		assert.equal(error.details.state, 'approved');
+		assert.equal(calls.length, 0);
+		assert.equal(h.ledger.get(h.id)!.state, 'approved');
+		const audit = h.ledger.auditEvents(h.id);
+		assert.equal(audit.at(-1)?.event, 'login_required');
 	} finally {
-		openFail.cleanup();
+		h.cleanup();
 	}
+});
 
-	// The worker closes its tab after each batch, so fill and click share one
-	// batch. An error there is uncertain: terminal sent_unverified, never failed.
-	const sendFail = seed();
+test('unapproved, mismatched approval, wrong hash and duplicate send refuse before any browser command', async () => {
+	// Prepared draft: refused.
+	const prepared = seed({ state: 'prepared' });
 	try {
-		const { worker, sends } = makeWorker({ send: { ok: false, code: 'tool_error', message: 'type failed' } });
+		const { worker, calls } = makeWorker();
 		await expectError(
 			() =>
-				runGuardedSend(sendFail.ledger, sendFail.id, {
-					agent: 'freebuff-26',
+				runGuardedSend(prepared.ledger, prepared.id, {
+					agent: 'freebuff-27',
 					worker,
-					pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([]) })
+					pages: makePages({ status: 200, html: loggedInListing() })
+				}),
+			'invalid_transition'
+		);
+		assert.equal(calls.length, 0);
+		assert.equal(prepared.ledger.get(prepared.id)!.state, 'prepared');
+	} finally {
+		prepared.cleanup();
+	}
+
+	// Wrong approval reference and a tampered message hash: refused, no browser.
+	const approved = seed();
+	try {
+		const { worker, calls } = makeWorker();
+		await expectError(
+			() =>
+				runGuardedSend(approved.ledger, approved.id, {
+					agent: 'freebuff-27',
+					approvalRef: 'room-other',
+					worker,
+					pages: makePages({ status: 200, html: loggedInListing() })
+				}),
+			'approval_mismatch'
+		);
+		assert.equal(calls.length, 0);
+		assert.equal(approved.ledger.get(approved.id)!.state, 'approved');
+
+		const raw = new DatabaseSync(approved.ledger.dbPath);
+		raw.prepare('UPDATE requests SET message_text = ? WHERE id = ?').run(`${MESSAGE} (changed)`, approved.id);
+		raw.close();
+		await expectError(
+			() =>
+				runGuardedSend(approved.ledger, approved.id, {
+					agent: 'freebuff-27',
+					worker,
+					pages: makePages({ status: 200, html: loggedInListing() })
+				}),
+			'approval_mismatch'
+		);
+		assert.equal(calls.length, 0);
+	} finally {
+		approved.cleanup();
+	}
+
+	// Duplicate send after a verified send never clicks again.
+	const done = seed();
+	try {
+		const { worker, calls } = makeWorker();
+		await runGuardedSend(done.ledger, done.id, {
+			agent: 'freebuff-27',
+			worker,
+			pages: makePages({ status: 200, html: loggedInListing() })
+		});
+		await expectError(
+			() =>
+				runGuardedSend(done.ledger, done.id, {
+					agent: 'freebuff-27',
+					worker,
+					pages: makePages({ status: 200, html: loggedInListing() })
+				}),
+			'invalid_transition'
+		);
+		assert.equal(calls.length, 1);
+	} finally {
+		done.cleanup();
+	}
+});
+
+test('worker error in the send batch is uncertain: terminal sent_unverified, never failed', async () => {
+	const h = seed();
+	try {
+		const { worker, calls } = makeWorker({ result: { ok: false, code: 'tool_error', message: 'type failed' } });
+		await expectError(
+			() =>
+				runGuardedSend(h.ledger, h.id, {
+					agent: 'freebuff-27',
+					worker,
+					pages: makePages({ status: 200, html: loggedInListing() })
 				}),
 			'sent_unverified'
 		);
-		assert.equal(sends().length, 1);
-		assert.equal(sendFail.ledger.get(sendFail.id)!.state, 'sent_unverified');
+		assert.equal(calls.length, 1);
+		assert.equal(h.ledger.get(h.id)!.state, 'sent_unverified');
 	} finally {
-		sendFail.cleanup();
+		h.cleanup();
 	}
 });
 
@@ -730,9 +900,32 @@ test('messages parser matches checked thread markup and exact approved text', ()
 
 	assert.equal(verifyMessageInThreads('', input).reason, 'empty_page');
 	assert.equal(verifyMessageInThreads('<html>Hallo</html>', input).reason, 'not_a_messages_page');
+
+	// The bounded payload path applies the same recipient, title, exact text and
+	// timestamp checks as the HTML parser.
+	const payload = (spec: ThreadPayloadSpec) => threadPayload(spec) as any;
+	const ok = verifyThreadPayload(payload({}), input);
+	assert.equal(ok.found, true);
+	assert.equal(ok.threadUrl, 'https://www.wg-gesucht.de/nachricht.html?nachrichten-id=123450007');
+	assert.equal(ok.conversationId, '123450007');
+	assert.equal(ok.messageId, MESSAGE_ID);
+	assert.equal(ok.messageTimestamp, SENT_AT);
+	assert.equal(verifyThreadPayload(payload({ recipient: 'A.B' }), input).reason, 'recipient_not_found');
+	assert.equal(verifyThreadPayload(payload({ adCardText: 'Anzeige ohne Namen' }), input).reason, 'recipient_not_found');
+	assert.equal(verifyThreadPayload(payload({ title: 'Andere Wohnung' }), input).reason, 'listing_title_not_found');
+	assert.equal(
+		verifyThreadPayload(payload({ messages: [{ text: `${MESSAGE}\nPS: anders` }] }), input).reason,
+		'message_text_not_found'
+	);
+	assert.equal(
+		verifyThreadPayload(payload({ messages: [{ timestamp: '' }] }), input).reason,
+		'message_timestamp_missing'
+	);
+	assert.equal(verifyThreadPayload(payload({ conversationId: '' }), input).reason, 'conversation_id_missing');
+	assert.equal(verifyThreadPayload(payload({ messages: [] }), input).reason, 'message_text_not_found');
 });
 
-test('contact selectors and send commands match the checked WG-Gesucht contact markup', () => {
+test('contact selectors and send commands match the checked WG-Gesucht markup', () => {
 	// The listing fixture carries the real "Nachricht senden" anchor (wgg-btn-primary,
 	// href /nachricht-senden/<slug>.<id>.html) that CONTACT_LINK_SELECTOR targets.
 	assert.equal(CONTACT_LINK_SELECTOR, "a.wgg-btn-primary[href*='nachricht-senden']");
@@ -751,13 +944,202 @@ test('contact selectors and send commands match the checked WG-Gesucht contact m
 	const contactBody = CONTACT_FIXTURE.replace(/<!--[\s\S]*?-->/g, '');
 	assert.doesNotMatch(contactBody, /csrf|token|cookie|PHPSESSID|@/i);
 
-	// The send batch uses the real Browser MCP grammar: quoted targets, wait for
-	// the contact page, fill (not the selector-taking type form), quoted click.
-	assert.deepEqual(buildSendCommands(LISTING_URL, MESSAGE), [
+	// The single batch uses the real Browser MCP grammar: quoted targets, wait
+	// for the contact page, fill (not the selector-taking type form), quoted
+	// click, then the list and thread-page verification evals.
+	const commands = buildSendCommands(LISTING_URL, MESSAGE, RECIPIENT, LISTING_TITLE);
+	assert.deepEqual(commands, [
 		`goto ${LISTING_URL}`,
+		buildPreSendGuardCommand(RECIPIENT),
 		`click ${JSON.stringify(CONTACT_LINK_SELECTOR)}`,
 		'wait 3000',
 		`fill ${JSON.stringify(MESSAGE_FIELD_SELECTOR)} ${JSON.stringify(MESSAGE)}`,
-		`click ${JSON.stringify(SUBMIT_BUTTON_SELECTOR)}`
+		`click ${JSON.stringify(SUBMIT_BUTTON_SELECTOR)}`,
+		'wait 3000',
+		`goto ${MESSAGES_URL}`,
+		'wait 3500',
+		buildOpenThreadCommand(LISTING_TITLE),
+		'wait 3500',
+		THREAD_VERIFICATION_EVAL_COMMAND
 	]);
+	assert.ok(buildPreSendGuardCommand(RECIPIENT).includes('.contact_box_sticky'));
+	assert.ok(buildPreSendGuardCommand(RECIPIENT).includes(PRE_SEND_GUARD_MARKER));
+});
+
+test('one batch in one tab against the fake Browser MCP daemon: send, open thread page, verify, one tab open and close', async () => {
+	const sandbox = makeSandbox();
+	let proc: Awaited<ReturnType<typeof startWorker>> | null = null;
+	const dir = mkdtempSync(join(tmpdir(), 'housing-wg-send-daemon-'));
+	const ledger = new HousingLedger({ stateDir: join(dir, 'state') });
+	try {
+		const payloadFile = join(dir, 'thread-verification-payload.json');
+		writeFileSync(payloadFile, JSON.stringify(threadPayload()), 'utf8');
+		proc = await startWorker(sandbox, {
+			FAKE_MCP_EVAL_RESULT: payloadFile,
+			FAKE_MCP_FAST_WAITS: '1'
+		});
+
+		const prepared = ledger.prepare(
+			{
+				platform: 'wg-gesucht',
+				listingUrl: LISTING_URL,
+				listingId: LISTING_ID,
+				recipientName: RECIPIENT,
+				purpose: 'mietangebot',
+				messageText: MESSAGE
+			},
+			{ actor: 'freebuff-27' }
+		);
+		const approved = ledger.approve(
+			prepared.request.id,
+			{ approvalRef: 'room-messages-3408-3434', approver: 'michael', messageSha256: prepared.request.message_sha256 },
+			{ actor: 'michael' }
+		);
+
+		const result = await runGuardedSend(ledger, approved.id, {
+			agent: 'freebuff-27',
+			actor: 'freebuff-27',
+			worker: createWorkerPort({ home: sandbox.home }),
+			pages: makePages({ status: 200, html: LISTING_FIXTURE }),
+			listingCheck: 'public'
+		});
+		assert.equal(result.status, 'verified');
+		assert.equal(result.threadUrl, `https://www.wg-gesucht.de/nachricht.html?nachrichten-id=${CONVERSATION_ID}`);
+		assert.equal(result.conversationId, CONVERSATION_ID);
+		assert.equal(result.messageId, MESSAGE_ID);
+		assert.equal(result.messageTimestamp, SENT_AT);
+		assert.equal(ledger.get(approved.id)!.state, 'verified');
+		assert.equal(ledger.get(approved.id)!.verified_thread_url, result.threadUrl);
+
+		const fake = readFakeState(sandbox);
+		assert.equal(fake.sentMessages.length, 1);
+		assert.equal(fake.sentMessages[0].message, MESSAGE);
+		assert.equal(fake.sentMessages[0].adUrl, LISTING_URL);
+		assert.equal(fake.tabs.length, 0);
+		assert.equal(fake.maxOpenTabs, 1);
+
+		const log = readLog(sandbox);
+		const events = log.map((entry) => entry.event);
+		assert.equal(events.filter((event) => event === 'tab_open').length, 1);
+		assert.equal(events.filter((event) => event === 'tab_close').length, 1);
+		assert.equal(events.filter((event) => event === 'form_open').length, 1);
+		assert.equal(events.filter((event) => event === 'form_fill').length, 1);
+		assert.equal(events.filter((event) => event === 'form_submit_click').length, 1);
+		// The same tab navigated from the conversation list to the thread page.
+		const threadNavigation = log.find(
+			(entry) => entry.event === 'navigate' && String(entry.url).includes('/nachricht.html?nachrichten-id=')
+		);
+		assert.ok(threadNavigation, 'thread page was opened in the same tab');
+		assert.match(String(threadNavigation.url), new RegExp(`nachrichten-id=${CONVERSATION_ID}`));
+	} finally {
+		await stopWorkerProc(proc);
+		ledger.close();
+		rmSync(dir, { recursive: true, force: true });
+		cleanupSandbox(sandbox);
+	}
+});
+
+test('fake daemon cap truncation ends sent_unverified, not verified', async () => {
+	const sandbox = makeSandbox();
+	let proc: Awaited<ReturnType<typeof startWorker>> | null = null;
+	const dir = mkdtempSync(join(tmpdir(), 'housing-wg-send-daemon-'));
+	const ledger = new HousingLedger({ stateDir: join(dir, 'state') });
+	try {
+		const payloadFile = join(dir, 'thread-verification-payload.json');
+		writeFileSync(payloadFile, JSON.stringify(threadPayload()), 'utf8');
+		proc = await startWorker(sandbox, {
+			FAKE_MCP_EVAL_RESULT: payloadFile,
+			FAKE_MCP_EVAL_MAX_CHARS: '60',
+			FAKE_MCP_FAST_WAITS: '1'
+		});
+		const prepared = ledger.prepare(
+			{
+				platform: 'wg-gesucht',
+				listingUrl: LISTING_URL,
+				listingId: LISTING_ID,
+				recipientName: RECIPIENT,
+				purpose: 'mietangebot',
+				messageText: MESSAGE
+			},
+			{ actor: 'freebuff-27' }
+		);
+		const approved = ledger.approve(
+			prepared.request.id,
+			{ approvalRef: 'room-messages-3408-3434', approver: 'michael', messageSha256: prepared.request.message_sha256 },
+			{ actor: 'michael' }
+		);
+		const error = await expectError(
+			() =>
+				runGuardedSend(ledger, approved.id, {
+					agent: 'freebuff-27',
+					worker: createWorkerPort({ home: sandbox.home }),
+					pages: makePages({ status: 200, html: LISTING_FIXTURE }),
+					listingCheck: 'public'
+				}),
+			'sent_unverified'
+		);
+		assert.equal(error.details.reason, 'verification_payload_invalid');
+		assert.equal(ledger.get(approved.id)!.state, 'sent_unverified');
+		assert.equal(readFakeState(sandbox).sentMessages.length, 1);
+	} finally {
+		await stopWorkerProc(proc);
+		ledger.close();
+		rmSync(dir, { recursive: true, force: true });
+		cleanupSandbox(sandbox);
+	}
+});
+
+test('fake daemon logged-out batch stops at the pre-click guard: one tab, login_required, draft stays approved', async () => {
+	const sandbox = makeSandbox();
+	let proc: Awaited<ReturnType<typeof startWorker>> | null = null;
+	const dir = mkdtempSync(join(tmpdir(), 'housing-wg-send-daemon-'));
+	const ledger = new HousingLedger({ stateDir: join(dir, 'state') });
+	try {
+		proc = await startWorker(sandbox, { FAKE_MCP_LOGGED_OUT: '1', FAKE_MCP_FAST_WAITS: '1' });
+		const prepared = ledger.prepare(
+			{
+				platform: 'wg-gesucht',
+				listingUrl: LISTING_URL,
+				listingId: LISTING_ID,
+				recipientName: RECIPIENT,
+				purpose: 'mietangebot',
+				messageText: MESSAGE
+			},
+			{ actor: 'freebuff-27' }
+		);
+		const approved = ledger.approve(
+			prepared.request.id,
+			{ approvalRef: 'room-messages-3408-3434', approver: 'michael', messageSha256: prepared.request.message_sha256 },
+			{ actor: 'michael' }
+		);
+		const error = await expectError(
+			() =>
+				runGuardedSend(ledger, approved.id, {
+					agent: 'freebuff-27',
+					worker: createWorkerPort({ home: sandbox.home }),
+					pages: makePages({ status: 200, html: LISTING_FIXTURE }),
+					listingCheck: 'public'
+				}),
+			'login_required'
+		);
+		assert.equal(error.details.state, 'approved');
+		assert.equal(ledger.get(approved.id)!.state, 'approved');
+		const fake = readFakeState(sandbox);
+		assert.equal(fake.sentMessages.length, 0);
+		assert.equal(fake.tabs.length, 0);
+		assert.equal(fake.maxOpenTabs, 1);
+		const events = readLog(sandbox).map((entry) => entry.event);
+		assert.equal(events.filter((event) => event === 'tab_open').length, 1);
+		assert.equal(events.filter((event) => event === 'tab_close').length, 1);
+		assert.ok(!events.includes('form_open'));
+		assert.ok(!events.includes('form_fill'));
+		assert.ok(!events.includes('form_submit_click'));
+		const audit = ledger.auditEvents(approved.id).map((event) => event.event);
+		assert.deepEqual(audit, ['prepared', 'approved', 'send_started', 'login_required']);
+	} finally {
+		await stopWorkerProc(proc);
+		ledger.close();
+		rmSync(dir, { recursive: true, force: true });
+		cleanupSandbox(sandbox);
+	}
 });

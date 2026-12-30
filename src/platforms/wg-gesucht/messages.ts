@@ -16,6 +16,12 @@
 // the message bubbles; verification needs the thread page. The parser never
 // reads tokens, cookies or account data; it only matches the recipient, the ad
 // title, the exact approved outbound message text and its timestamp.
+//
+// The live send path reads a bounded structured payload from the thread page
+// with one `eval` in the same worker batch (the Browser MCP `eval` output is
+// capped at 10,000 characters, so raw thread HTML is not usable).
+// `parseThreadVerificationPayload` decodes that payload and
+// `verifyThreadPayload` applies the same checks as the HTML parser.
 
 import { decodeEntities, parseAttribute } from '../../shared/html.ts';
 
@@ -119,6 +125,145 @@ function validTimestamp(text: string): boolean {
 	return /(\d{1,2}\.\d{1,2}\.\d{2,4}|\d{1,2}:\d{2})/.test(trimmed);
 }
 
+function normalizeMessageText(value: string): string {
+	return value
+		.replace(/\u00a0/g, ' ')
+		.replace(/\r\n/g, '\n')
+		.split('\n')
+		.map((line) => line.replace(/[ \t]+$/g, ''))
+		.join('\n')
+		.trim();
+}
+
+function matchesTitle(titleText: string, wantedTitle: string): boolean {
+	const normalized = normalizeSpace(titleText);
+	return (
+		!!normalized &&
+		(normalized === wantedTitle || normalized.includes(wantedTitle) || wantedTitle.includes(normalized))
+	);
+}
+
+export interface ThreadVerificationMessage {
+	id: string | null;
+	text: string;
+	timestamp: string;
+}
+
+export interface ThreadVerificationPayload {
+	conversationId: string;
+	title: string;
+	adCardText: string;
+	messages: ThreadVerificationMessage[];
+}
+
+function parseJson(text: string): { ok: true; value: unknown } | { ok: false } {
+	try {
+		return { ok: true, value: JSON.parse(text) };
+	} catch {
+		return { ok: false };
+	}
+}
+
+/**
+ * Parse the bounded JSON payload returned by the thread verification eval.
+ * The real worker prefixes each eval output with a `✓ eval ...` trace line,
+ * while the plain daemon output and the fake server start with the payload.
+ * The daemon prints `compactJson(result)`, so the payload is a JSON object
+ * string (or, if the eval returned a string, a JSON-encoded string that
+ * decodes to the object). A truncated or malformed payload returns null and
+ * the send ends terminal `sent_unverified`.
+ */
+export function parseThreadVerificationPayload(raw: unknown): ThreadVerificationPayload | null {
+	if (typeof raw !== 'string') return null;
+	const trimmed = raw.trim();
+	if (trimmed === '') return null;
+	let parsed = parseJson(trimmed);
+	if (!parsed.ok) {
+		const lines = trimmed
+			.split(/\r?\n/)
+			.map((line) => line.trim())
+			.filter((line) => line !== '');
+		const lastLine = lines.at(-1);
+		if (!lastLine) return null;
+		parsed = parseJson(lastLine);
+		if (!parsed.ok) return null;
+	}
+	let value: unknown = parsed.value;
+	if (typeof value === 'string') {
+		const second = parseJson(value.trim());
+		if (!second.ok) return null;
+		value = second.value;
+	}
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+	const record = value as Record<string, unknown>;
+	const conversationId = typeof record.conversationId === 'string' ? record.conversationId.trim() : '';
+	const title = typeof record.title === 'string' ? record.title : '';
+	const adCardText = typeof record.adCardText === 'string' ? record.adCardText : '';
+	const messagesRaw = Array.isArray(record.messages) ? record.messages : [];
+	const messages: ThreadVerificationMessage[] = [];
+	for (const entry of messagesRaw) {
+		if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+		const message = entry as Record<string, unknown>;
+		if (typeof message.text !== 'string') continue;
+		const id = typeof message.id === 'string' && ID_PATTERN.test(message.id) ? message.id : null;
+		const timestamp = typeof message.timestamp === 'string' ? message.timestamp : '';
+		messages.push({ id, text: message.text, timestamp });
+	}
+	return { conversationId, title, adCardText, messages };
+}
+
+/** Verify the bounded thread payload from the same-tab eval against the approved draft. */
+export function verifyThreadPayload(
+	payload: ThreadVerificationPayload,
+	input: MessagesVerificationInput
+): MessagesVerificationResult {
+	const missing = (reason: string): MessagesVerificationResult => ({
+		found: false,
+		threadUrl: null,
+		conversationId: null,
+		messageId: null,
+		messageTimestamp: null,
+		reason
+	});
+
+	const wantedMessage = normalizeMessageText(input.messageText);
+	const wantedRecipient = normalizeName(input.recipientName);
+	const wantedTitle = normalizeSpace(input.listingTitle);
+	if (!wantedMessage || !wantedRecipient || !wantedTitle) return missing('incomplete_draft');
+	if (!payload.title && !payload.adCardText && payload.messages.length === 0) {
+		return missing('empty_page');
+	}
+
+	const threadUrl = buildThreadUrl(payload.conversationId);
+	if (!threadUrl) return missing('conversation_id_missing');
+	if (!matchesTitle(payload.title, wantedTitle)) return missing('listing_title_not_found');
+	if (!payload.adCardText || !normalizeName(payload.adCardText).includes(wantedRecipient)) {
+		return missing('recipient_not_found');
+	}
+
+	let sawMessage = false;
+	let sawTimestamp = false;
+	for (const message of payload.messages) {
+		if (normalizeMessageText(message.text) !== wantedMessage) continue;
+		sawMessage = true;
+		const timestamp = normalizeSpace(message.timestamp);
+		if (!validTimestamp(timestamp)) continue;
+		sawTimestamp = true;
+		return {
+			found: true,
+			threadUrl,
+			conversationId: payload.conversationId,
+			messageId: message.id,
+			messageTimestamp: timestamp,
+			reason: null
+		};
+	}
+
+	if (!sawMessage) return missing('message_text_not_found');
+	if (!sawTimestamp) return missing('message_timestamp_missing');
+	return missing('thread_not_found');
+}
+
 /** Parse one WG-Gesucht thread-page HTML snapshot and look for the approved message. */
 export function verifyMessageInThreads(
 	html: string,
@@ -136,12 +281,7 @@ export function verifyMessageInThreads(
 	if (typeof html !== 'string' || html.trim() === '') return missing('empty_page');
 	if (!/messages_container|message_text|Nachrichten/i.test(html)) return missing('not_a_messages_page');
 
-	const wantedMessage = input.messageText
-		.replace(/\r\n/g, '\n')
-		.split('\n')
-		.map((line) => line.replace(/[ \t]+$/g, ''))
-		.join('\n')
-		.trim();
+	const wantedMessage = normalizeMessageText(input.messageText);
 	const wantedRecipient = normalizeName(input.recipientName);
 	const wantedTitle = normalizeSpace(input.listingTitle);
 	if (!wantedMessage || !wantedRecipient || !wantedTitle) return missing('incomplete_draft');
@@ -159,10 +299,7 @@ export function verifyMessageInThreads(
 	const adCardText = normalizeSpace(stripTags(adCard));
 	const titleMatch = /<span\b[^>]*\bclass="[^"]*\bconversation_ad_card_title\b[^"]*"[^>]*>([\s\S]*?)<\/span>/i.exec(adCard);
 	const titleText = titleMatch ? normalizeSpace(stripTags(titleMatch[1])) : '';
-	const titleMatches =
-		!!titleText &&
-		(titleText === wantedTitle || titleText.includes(wantedTitle) || wantedTitle.includes(titleText));
-	if (!titleMatches) return missing('listing_title_not_found');
+	if (!matchesTitle(titleText, wantedTitle)) return missing('listing_title_not_found');
 	if (!normalizeName(adCardText).includes(wantedRecipient)) return missing('recipient_not_found');
 
 	// Messages inside div#messages_container.

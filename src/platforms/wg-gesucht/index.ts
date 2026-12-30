@@ -54,22 +54,40 @@ export {
 } from './worker.ts';
 export type { WorkerAdapterOptions } from './worker.ts';
 
-export { verifyMessageInThreads } from './messages.ts';
-export type { MessagesVerificationInput, MessagesVerificationResult } from './messages.ts';
+export {
+	parseThreadVerificationPayload,
+	verifyMessageInThreads,
+	verifyThreadPayload,
+} from './messages.ts';
+export type {
+	MessagesVerificationInput,
+	MessagesVerificationResult,
+	ThreadVerificationMessage,
+	ThreadVerificationPayload,
+} from './messages.ts';
 
 export {
 	BLOCKED_URL_PATTERNS,
 	CONTACT_LINK_SELECTOR,
 	MESSAGES_URL,
 	MESSAGE_FIELD_SELECTOR,
+	OPEN_THREAD_MARKER,
+	PRE_SEND_GUARD_MARKER,
 	SUBMIT_BUTTON_SELECTOR,
+	THREAD_NOT_FOUND_MARKER,
+	THREAD_VERIFICATION_EVAL_COMMAND,
+	buildOpenThreadCommand,
+	buildPreSendGuardCommand,
 	buildSendCommands,
 	detectLoginWall,
+	extractVerificationOutput,
+	isLoginGateFailure,
 	runGuardedSend,
 } from './send.ts';
 export type {
 	GuardedSendOptions,
 	GuardedSendResult,
+	ListingCheckMode,
 	PageReadResult,
 	SendPagePort,
 	SendWorkerPort,
