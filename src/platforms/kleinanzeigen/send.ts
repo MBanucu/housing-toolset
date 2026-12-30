@@ -177,6 +177,10 @@ async function runWorker(
   }
 }
 
+// A pre-send check failed before any browser work: nothing was clicked or
+// sent. Record an audit row on the approved draft and leave it approved so a
+// corrected draft (for example a fixed recipient after poster_mismatch) can be
+// sent again without creating a new draft or contact.
 function failPreSend(
   ledger: HousingLedger,
   record: RequestRecord,
@@ -185,11 +189,16 @@ function failPreSend(
   actor: string | undefined,
   extra: Record<string, unknown> = {}
 ): never {
-  ledger.markFailed(record.id, { reason: `${check}: ${reason}`, actor });
+  ledger.recordEvent(record.id, {
+    event: 'pre_send_check_failed',
+    reason: `${check}: ${reason}`,
+    actor,
+    metadata: { check, ...extra }
+  });
   throw new HousingToolsetError('pre_send_check_failed', `pre-send check failed (${check}): ${reason}`, {
     requestId: record.id,
     check,
-    state: 'failed',
+    state: record.state,
     ...extra
   });
 }

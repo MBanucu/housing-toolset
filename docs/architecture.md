@@ -49,14 +49,16 @@ The SQLite ledger stores one row per request in `requests`. The unique key `(pla
 prepared -> approved -> sending -> sent -> verified
               |           |---> sent_unverified (terminal)
               |           |---> approved (login_required before any click; retry after login)
-              |---> failed (terminal)
+              |---> failed (nothing reached the platform)
 
-prepared -> failed (terminal)
+prepared -> failed (nothing reached the platform)
+failed -> approved (correctRecipient on an unsent draft only)
 ```
 
 - **`prepare`** stores the exact message text, its SHA-256 (`message_sha256`), platform, listing URL/id, recipient and purpose. Repeating the same key with identical text returns the existing draft; changed text is reported as a hash mismatch without modifying the stored draft.
 - **`approve`** requires a non-empty approval reference, approver and the exact draft `message_sha256`; it records the binding to draft id, listing id, hash, approver and timestamp. A wrong hash/listing is `approval_mismatch`; an approval reference already used on another draft is `approval_ref_reused`.
-- **`send`** requires state `approved` with the bound approval and matching hash/reference. It moves to `sending`, then `sent` when the platform accepted the click, or `sent_unverified` when the outcome cannot be verified in the thread. Terminal states `failed`, `sent_unverified` and `verified` never resend.
+- **`send`** requires state `approved` with the bound approval and matching hash/reference. It moves to `sending`, then `sent` when the platform accepted the click, or `sent_unverified` when the outcome cannot be verified in the thread. Terminal states `sent_unverified` and `verified` never resend. A `failed` draft can only return to `approved` through `correct-recipient` / `correctRecipient`, which requires an approval binding, no `sent_at`, and a failure that came from `approved` (not from `sending`; a failure after `beginSend` may have reached the platform and is never corrected into a second send).
+- **`correctRecipient`** corrects the recipient of an unsent, approved draft (or an unsent failed draft with an approval binding, returning it to `approved`). The message text, its hash and the approval binding stay unchanged; one `recipient_corrected` audit row records the previous and new recipient. Pre-send check failures (`listing_gone`, `poster_mismatch`, `outside_karlsruhe`, ...) no longer mark a draft `failed`: they record a `pre_send_check_failed` audit row and leave the draft `approved`.
 - **`verify`** checks the platform thread after a `sent` request and transitions `sent -> verified` with thread URL, conversation id and platform message id where available. An unfound thread leaves `sent_unverified`.
 - **Audit.** Every transition, human-check pause and adapter decision appends to `audit_events` with previous/new state, event, actor, reason, sanitized metadata and timestamp. SQLite triggers reject `UPDATE` and `DELETE` on `audit_events`. Metadata keys that look like cookies, tokens, passwords, secrets, CSRF values, authorization or sessions are dropped; long strings are truncated. No secret values are logged.
 

@@ -627,7 +627,8 @@ test('public listing check mode: the batch contact-button guard is the login gat
 		);
 		assert.equal(error.details.check, 'listing_gone');
 		assert.equal(calls.length, 0);
-		assert.equal(gone.ledger.get(gone.id)!.state, 'failed');
+		assert.equal(gone.ledger.get(gone.id)!.state, 'approved');
+		assert.equal(gone.ledger.auditEvents(gone.id).at(-1)?.event, 'pre_send_check_failed');
 	} finally {
 		gone.cleanup();
 	}
@@ -732,13 +733,62 @@ test('listing gone, other city, wrong host and poster mismatch stop before any b
 			assert.equal(error.details.check, entry.check, entry.name);
 			assert.equal(calls.length, 0, `${entry.name}: no browser command`);
 			const record = h.ledger.get(h.id)!;
-			assert.equal(record.state, 'failed', entry.name);
+			assert.equal(record.state, 'approved', entry.name);
 			const audit = h.ledger.auditEvents(h.id);
-			assert.equal(audit.at(-1)?.event, 'failed', entry.name);
+			assert.equal(audit.at(-1)?.event, 'pre_send_check_failed', entry.name);
 			assert.match(audit.at(-1)?.reason ?? '', new RegExp(entry.check), entry.name);
 		} finally {
 			h.cleanup();
 		}
+	}
+});
+
+test('poster mismatch keeps the draft approved; correcting the recipient allows the same draft to send', async () => {
+	const h = seed();
+	try {
+		const mismatch = loggedInListing().replaceAll('<h2>S.B</h2>', '<h2>M.K</h2>');
+		const { worker: firstWorker, calls: firstCalls } = makeWorker();
+		await expectError(
+			() =>
+				runGuardedSend(h.ledger, h.id, {
+					agent: 'freebuff-26',
+					worker: firstWorker,
+					pages: makePages({ status: 200, html: mismatch })
+				}),
+			'pre_send_check_failed'
+		);
+		assert.equal(firstCalls.length, 0);
+		assert.equal(h.ledger.get(h.id)!.state, 'approved');
+
+		const corrected = h.ledger.correctRecipient(h.id, { recipientName: 'M.K', actor: 'freebuff-26' });
+		assert.equal(corrected.state, 'approved');
+		assert.equal(corrected.recipient_name, 'M.K');
+		assert.equal(corrected.message_sha256, h.record.message_sha256);
+
+		const { worker, calls } = makeWorker({
+			verificationOutput: payloadJson([{ recipient: 'M.K', messageId: MESSAGE_ID }])
+		});
+		const result = await runGuardedSend(h.ledger, h.id, {
+			agent: 'freebuff-26',
+			approvalRef: 'msg-52',
+			worker,
+			pages: makePages({ status: 200, html: mismatch })
+		});
+		assert.equal(result.status, 'verified');
+		assert.equal(calls.length, 1);
+		const events = h.ledger.auditEvents(h.id).map((event) => event.event);
+		assert.deepEqual(events, [
+			'prepared',
+			'approved',
+			'pre_send_check_failed',
+			'recipient_corrected',
+			'send_started',
+			'send_clicked',
+			'sent',
+			'verified'
+		]);
+	} finally {
+		h.cleanup();
 	}
 });
 

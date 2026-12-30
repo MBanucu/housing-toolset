@@ -613,9 +613,9 @@ test('listing gone, other city, wrong host, other listing and poster mismatch st
 			assert.equal(error.details.check, entry.check, entry.name);
 			assert.equal(calls.length, 0, `${entry.name}: no browser command`);
 			const record = h.ledger.get(h.id)!;
-			assert.equal(record.state, 'failed', entry.name);
+			assert.equal(record.state, 'approved', entry.name);
 			const audit = h.ledger.auditEvents(h.id);
-			assert.equal(audit.at(-1)?.event, 'failed', entry.name);
+			assert.equal(audit.at(-1)?.event, 'pre_send_check_failed', entry.name);
 			assert.match(audit.at(-1)?.reason ?? '', new RegExp(entry.check), entry.name);
 		} finally {
 			h.cleanup();

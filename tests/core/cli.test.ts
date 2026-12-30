@@ -108,6 +108,39 @@ test('CLI status, prepare, show, approve, list and the send placeholder', () => 
 	});
 });
 
+test('CLI correct-recipient corrects an unsent approved draft and refuses prepared drafts', () => {
+	withStateDir((dir) => {
+		const id = parseJson(runCli([...prepareArgs(), '--json'], dir).stdout).request.id as string;
+
+		const tooEarly = runCli(['correct-recipient', id, '--recipient', 'M.K', '--json'], dir);
+		assert.equal(tooEarly.status, 4);
+		assert.match(tooEarly.stderr, /error invalid_transition:/);
+
+		const approved = runCli(
+			['approve', id, '--approval-ref', 'msg-52', '--approver', 'michael', '--message-sha256', MESSAGE_HASH, '--json'],
+			dir
+		);
+		assert.equal(approved.status, 0, approved.stderr);
+
+		const corrected = runCli(
+			['correct-recipient', id, '--recipient', 'M.K', '--actor', 'freebuff-26', '--reason', 'account name differs', '--json'],
+			dir
+		);
+		assert.equal(corrected.status, 0, corrected.stderr);
+		const correctedJson = parseJson(corrected.stdout);
+		assert.equal(correctedJson.request.state, 'approved');
+		assert.equal(correctedJson.request.recipient_name, 'M.K');
+		assert.equal(correctedJson.request.message_sha256, MESSAGE_HASH);
+		assert.equal(correctedJson.request.approval_ref, 'msg-52');
+
+		const shown = parseJson(runCli(['show', id, '--json'], dir).stdout);
+		assert.equal(shown.request.recipient_name, 'M.K');
+		assert.equal(shown.audit.at(-1).event, 'recipient_corrected');
+		assert.equal(shown.audit.at(-1).previous_state, 'approved');
+		assert.equal(shown.audit.at(-1).new_state, 'approved');
+	})
+});
+
 test('CLI prepare accepts a message file, reports duplicates and hash mismatch', () => {
 	withStateDir((dir) => {
 		const messageFile = join(dir, 'message.txt');
