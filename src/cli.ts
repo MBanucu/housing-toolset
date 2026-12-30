@@ -7,13 +7,18 @@ import { readFileSync } from 'node:fs';
 import { EXIT_CODES, HousingToolsetError, exitCodeForError, isHousingToolsetError } from './core/errors.ts';
 import { HousingLedger, type RequestRecord } from './core/ledger.ts';
 import { assertTransition } from './core/state-machine.ts';
-import { runGuardedSend } from './platforms/kleinanzeigen/send.ts';
+import { runGuardedSend as runKleinanzeigenGuardedSend } from './platforms/kleinanzeigen/send.ts';
 import {
-	createPublicListingPages,
-	createWorkerPort,
+	createPublicListingPages as createKleinanzeigenListingPages,
+	createWorkerPort as createKleinanzeigenWorkerPort,
 	isLiveSendEnabled,
 	LIVE_SEND_ENV
 } from './platforms/kleinanzeigen/live.ts';
+import { runGuardedSend as runWgGesuchtGuardedSend } from './platforms/wg-gesucht/send.ts';
+import {
+	createPublicListingPages as createWgGesuchtListingPages,
+	createWorkerPort as createWgGesuchtWorkerPort
+} from './platforms/wg-gesucht/live.ts';
 
 
 type ParsedArgs = {
@@ -321,14 +326,40 @@ async function run(argv: string[]): Promise<number> {
 					);
 				}
 				const db = open();
-				const result = await runGuardedSend(db, parsed.positionals[0], {
-					agent,
-					approvalRef: stringFlag(parsed.flags, 'approval-ref'),
-					actor: stringFlag(parsed.flags, 'actor') ?? agent,
-					worker: createWorkerPort(),
-					pages: createPublicListingPages(),
-					listingCheck: 'public'
-				});
+				const record = db.get(parsed.positionals[0]);
+				if (!record) {
+					throw new HousingToolsetError('not_found', `no request with id ${parsed.positionals[0]}`, {
+						id: parsed.positionals[0]
+					});
+				}
+				const approvalRef = stringFlag(parsed.flags, 'approval-ref');
+				const actor = stringFlag(parsed.flags, 'actor') ?? agent;
+				let result;
+				if (record.platform === 'wg-gesucht') {
+					result = await runWgGesuchtGuardedSend(db, record.id, {
+						agent,
+						approvalRef,
+						actor,
+						worker: createWgGesuchtWorkerPort(),
+						pages: createWgGesuchtListingPages(),
+						listingCheck: 'public'
+					});
+				} else if (record.platform === 'kleinanzeigen') {
+					result = await runKleinanzeigenGuardedSend(db, record.id, {
+						agent,
+						approvalRef,
+						actor,
+						worker: createKleinanzeigenWorkerPort(),
+						pages: createKleinanzeigenListingPages(),
+						listingCheck: 'public'
+					});
+				} else {
+					throw new HousingToolsetError(
+						'validation_error',
+						'send-live only supports kleinanzeigen and wg-gesucht requests',
+						{ platform: record.platform }
+					);
+				}
 				if (wantsJson) printJson(result);
 				else {
 					process.stdout.write(`verified ${result.requestId}\n`);

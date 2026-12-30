@@ -55,6 +55,13 @@ const SEND_MODE = process.env.FAKE_MCP_SEND_MODE ?? "ok";
 const LOGGED_OUT = process.env.FAKE_MCP_LOGGED_OUT === "1";
 const LIVE_MESSAGE_FIELD = "dialog[aria-modal=true] textarea";
 const LIVE_SUBMIT_BUTTON = "dialog[aria-modal=true] .flex.justify-end.mt-large button";
+const WG_LISTING_URL = "https://www.wg-gesucht.de/wg-zimmer-in-Karlsruhe-Weststadt.14491385.html";
+const WG_CONTACT_URL = "https://www.wg-gesucht.de/nachricht-senden/wg-zimmer-in-Karlsruhe-Weststadt.14491385.html";
+const WG_CONTACT_LINK_SELECTOR = "a.wgg-btn-primary[href*='nachricht-senden']";
+const WG_MESSAGE_FIELD = "#message_input";
+const WG_SUBMIT_BUTTON = "#messenger_form button[type=submit]";
+const WG_CONVERSATION_ID = "123450007";
+const WG_MESSAGE_ID = "900000042";
 
 function decodeCommandArg(raw: string): string {
   const trimmed = raw.trim();
@@ -218,8 +225,31 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
       const tab = currentTabId ? state.tabs.find((entry) => entry.id === currentTabId) : undefined;
       if (!tab) throw new Error("no current tab for eval");
       if (line.includes("PRE_SEND_LOGIN_REQUIRED")) {
+        if (line.includes("nachricht-senden")) {
+          // WG pre-click guard: the logged-in listing page must be open.
+          if (
+            LOGGED_OUT ||
+            !tab.url.includes("wg-gesucht.de") ||
+            tab.url.includes("/nachricht-senden/") ||
+            tab.url.includes("/nachrichten.html")
+          ) {
+            throw new Error("PRE_SEND_LOGIN_REQUIRED");
+          }
+          outputs.push(`✓ ${line}\ncontact_ready`);
+          continue;
+        }
         if (LOGGED_OUT || !tab.url.includes("/s-anzeige/")) throw new Error("PRE_SEND_LOGIN_REQUIRED");
         outputs.push(`✓ ${line}\ncontact_ready`);
+        continue;
+      }
+      if (line.includes("WGG_OPEN_THREAD")) {
+        const sent = state.sentMessages[state.sentMessages.length - 1];
+        if (!sent || SEND_MODE === "lost") throw new Error("POST_SEND_THREAD_NOT_FOUND");
+        tab.url = `https://www.wg-gesucht.de/nachricht.html?nachrichten-id=${sent.conversationId}&list=1#last_message_id_${sent.messageId}`;
+        tab.title = "Nachrichten von :: WG-Gesucht.de ::";
+        writeState(state);
+        logEvent("navigate", { clientName, id: tab.id, url: tab.url });
+        outputs.push(`✓ ${line}\n${JSON.stringify({ opened: true })}`);
         continue;
       }
       // Mirror the real daemon: `eval` prints compactJson(result) capped at
@@ -250,6 +280,17 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
       const state = readState();
       const tab = currentTabId ? state.tabs.find((entry) => entry.id === currentTabId) : undefined;
       if (!tab) throw new Error("no current tab for fill");
+      if (target === WG_MESSAGE_FIELD) {
+        if (LOGGED_OUT) throw new Error("contact form is behind a login gate");
+        if (!tab.contactOpen || !tab.url.includes("/nachricht-senden/")) {
+          throw new Error("contact form is not open");
+        }
+        tab.draftMessage = String(value);
+        writeState(state);
+        logEvent("form_fill", { clientName, id: tab.id, selector: target });
+        outputs.push(`filled ${target}`);
+        continue;
+      }
       if (target !== LIVE_MESSAGE_FIELD) throw new Error(`unknown field: ${target}`);
       if (!tab.contactOpen) throw new Error("contact form is not open");
       tab.draftMessage = String(value);
@@ -285,6 +326,38 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
         writeState(state);
         logEvent("form_open", { clientName, id: tab.id });
         outputs.push("clicked #viewad-contact-button");
+        continue;
+      }
+      if (selector === WG_CONTACT_LINK_SELECTOR) {
+        if (LOGGED_OUT) throw new Error("contact link is behind a login gate");
+        tab.url = WG_CONTACT_URL;
+        tab.title = "Nachricht senden an Jonas Huber WG-Zimmer in Karlsruhe-Weststadt :: WG-Gesucht.de";
+        tab.contactOpen = true;
+        writeState(state);
+        logEvent("form_open", { clientName, id: tab.id });
+        logEvent("navigate", { clientName, id: tab.id, url: tab.url });
+        outputs.push(`clicked ${selector}`);
+        continue;
+      }
+      if (selector === WG_SUBMIT_BUTTON) {
+        if (LOGGED_OUT) throw new Error("send button is behind a login gate");
+        if (!tab.contactOpen || !tab.draftMessage) throw new Error("contact form is not filled");
+        logEvent("form_submit_click", { clientName, id: tab.id });
+        if (SEND_MODE === "lost") {
+          tab.sent = true;
+          writeState(state);
+          outputs.push(`clicked ${selector}`);
+          continue;
+        }
+        state.sentMessages.push({
+          adUrl: WG_LISTING_URL,
+          message: tab.draftMessage,
+          conversationId: WG_CONVERSATION_ID,
+          messageId: WG_MESSAGE_ID,
+        });
+        tab.sent = true;
+        writeState(state);
+        outputs.push(`clicked ${selector}`);
         continue;
       }
       if (selector === LIVE_SUBMIT_BUTTON) {

@@ -1,9 +1,10 @@
-// CLI refusal test for the guarded WG-Gesucht send path (issue 6).
+// CLI tests for the guarded WG-Gesucht send path (issue 6).
 //
 // The guarded adapter is tested with injected fake worker/page ports in
-// send.test.ts. The CLI and MCP send tools must stay blocked in every
-// environment until a live deployment is reviewed and approved: no
-// environment variable may switch them onto a real or fake browser worker.
+// send.test.ts. The plain `send` command and the MCP send tool stay blocked
+// in every environment. The explicit `send-live` command is off by default
+// (requires HOUSING_TOOLSET_LIVE_SEND=1 and an approved draft with a matching
+// approval binding and hash) and dispatches wg-gesucht drafts to the WG adapter.
 
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -18,7 +19,7 @@ const CORE_CLI = join(ROOT, 'src', 'cli.ts');
 const LISTING_FIXTURE = readFileSync(join(ROOT, 'fixtures', 'wg-gesucht', 'listing-weststadt.html'), 'utf8');
 const LISTING_URL = 'https://www.wg-gesucht.de/wg-zimmer-in-Karlsruhe-Weststadt.14491385.html';
 const LISTING_ID = '14491385';
-const RECIPIENT = 'Jonas';
+const RECIPIENT = 'Jonas Huber';
 const MESSAGE = [
 	'Guten Tag,',
 	'',
@@ -107,6 +108,86 @@ test('CLI send refuses a wg-gesucht draft with send_adapter_unavailable and chan
 		} finally {
 			ledger.close();
 		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test('CLI send-live refuses without the explicit live opt-in and changes nothing', async () => {
+	const dir = mkdtempSync(join(tmpdir(), 'housing-wg-send-live-cli-'));
+	try {
+		const id = seedApproved(dir);
+		const result = await runCoreCli(dir, ['send-live', id, '--agent', 'freebuff-27', '--json']);
+		assert.equal(result.code, 5, result.stderr);
+		assert.match(result.stderr, /error live_send_disabled:/);
+		assert.equal(lastErrorJson(result.stderr).error.code, 'live_send_disabled');
+		const ledger = new HousingLedger({ stateDir: dir });
+		try {
+			assert.equal(ledger.get(id)?.state, 'approved');
+		} finally {
+			ledger.close();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test('CLI send-live for wg-gesucht requires an approved draft and matching approval reference before any page read or browser work', async () => {
+	const dir = mkdtempSync(join(tmpdir(), 'housing-wg-send-live-cli-'));
+	try {
+		// Prepared (unapproved) draft: refused before any network or worker call.
+		const ledger0 = new HousingLedger({ stateDir: dir });
+		let preparedId: string;
+		try {
+			const prepared = ledger0.prepare({
+				platform: 'wg-gesucht',
+				listingUrl: LISTING_URL,
+				listingId: LISTING_ID,
+				recipientName: RECIPIENT,
+				purpose: 'mietangebot',
+				messageText: MESSAGE
+			});
+			preparedId = prepared.request.id;
+		} finally {
+			ledger0.close();
+		}
+		const preparedRun = await runCoreCli(
+			dir,
+			['send-live', preparedId, '--agent', 'freebuff-27', '--approval-ref', 'msg-52', '--json'],
+			{ HOUSING_TOOLSET_LIVE_SEND: '1' }
+		);
+		assert.equal(preparedRun.code, 4, preparedRun.stderr);
+		assert.equal(lastErrorJson(preparedRun.stderr).error.code, 'invalid_transition');
+
+		// Approved draft with the wrong approval reference: refused, no send.
+		const dir2 = mkdtempSync(join(tmpdir(), 'housing-wg-send-live-cli-'));
+		try {
+			const id = seedApproved(dir2);
+			const wrongRef = await runCoreCli(
+				dir2,
+				['send-live', id, '--agent', 'freebuff-27', '--approval-ref', 'msg-99', '--json'],
+				{ HOUSING_TOOLSET_LIVE_SEND: '1' }
+			);
+			assert.equal(wrongRef.code, 4, wrongRef.stderr);
+			assert.equal(lastErrorJson(wrongRef.stderr).error.code, 'approval_mismatch');
+			const ledger2 = new HousingLedger({ stateDir: dir2 });
+			try {
+				assert.equal(ledger2.get(id)?.state, 'approved');
+			} finally {
+				ledger2.close();
+			}
+		} finally {
+			rmSync(dir2, { recursive: true, force: true });
+		}
+
+		// Missing --agent is a validation error before any live action.
+		const noAgent = await runCoreCli(
+			dir,
+			['send-live', preparedId, '--json'],
+			{ HOUSING_TOOLSET_LIVE_SEND: '1' }
+		);
+		assert.equal(noAgent.code, 2, noAgent.stderr);
+		assert.equal(lastErrorJson(noAgent.stderr).error.code, 'validation_error');
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

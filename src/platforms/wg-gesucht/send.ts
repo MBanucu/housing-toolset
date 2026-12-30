@@ -1,31 +1,48 @@
-// Guarded WG-Gesucht send path (issue 6).
+// Guarded WG-Gesucht send path (issue 6, single-batch live verification).
 //
 // The send goes through the persistent one-tab browser worker and WG-Gesucht's
 // own contact form. It never calls internal endpoints (`/api/`, `/qs.php`,
 // `/nachricht-senden.html`), never reads CSRF values or cookies, and never
 // logs secrets. Every state change goes through the SQLite ledger.
 //
+// One send is one worker batch in one tab: open the listing, run a pre-click
+// guard eval (logged-in contact link and contact box with the approved
+// recipient), click the contact link, fill the exact approved text, click the
+// visible send button, open the conversation list at `/nachrichten.html`,
+// open the matching conversation thread page from the list, and read a
+// bounded verification payload from that thread page in the same tab. The
+// worker closes the owned tab once at the end of the batch.
+//
+// The real Browser MCP `eval` prints `compactJson(result)` capped at 10,000
+// characters by default, and the worker's tool output prefixes it with a
+// `✓ eval ...` trace line. The thread verification eval therefore returns a
+// small structured payload (conversation id, ad card title/text, the last own
+// messages with text and timestamp) that fits that cap; the adapter decodes
+// the JSON string or its trace-prefixed form. A truncated or unparseable
+// payload ends terminal `sent_unverified`.
+//
 // A human check (`cuba.html` or challenge text) is never solved, bypassed,
 // ticked, retried or continued. The worker keeps the single tab open and the
 // request pauses until Michael handles the check in Chrome.
 //
-// Live sending stays blocked until this path is reviewed and verified against
-// a real logged-in session. Tests use an injected worker port and saved HTML.
 // The contact link, message field and submit button selectors below were
 // checked read-only against the logged-in WG-Gesucht pages on 2026-12-30.
-// The thread-page markup read by `messages.ts` was checked read-only on the
-// logged-in account on 2026-12-30. Live wiring must open the thread page
-// (`/nachricht.html?nachrichten-id=<id>`) for verification, not only the
-// conversation list at `/nachrichten.html`.
+// The logged-in listing contact box shows the approved recipient in
+// `.contact_box_sticky b`; the contact link still carries the `auth_required`
+// class while logged in, so the guard checks the visible recipient and the
+// contact form, not that class. The thread markup read by `messages.ts` and
+// opened from the conversation list was checked read-only on the logged-in
+// account on 2026-12-30.
 
 import { detectHumanCheck, HUMAN_CHECK_MESSAGE, HUMAN_CHECK_URL_PATTERNS } from './human-check.ts';
 import { HousingToolsetError } from '../../core/errors.ts';
 import { sha256Hex, type HousingLedger, type RequestRecord } from '../../core/ledger.ts';
 import { assertTransition } from '../../core/state-machine.ts';
-import { verifyMessageInThreads } from './messages.ts';
+import { parseThreadVerificationPayload, verifyThreadPayload } from './messages.ts';
 import { parseListingHtml } from './parse.ts';
 import { tryParseListingUrl } from './url.ts';
 
+// Conversation list. The thread page itself is `/nachricht.html?nachrichten-id=<id>`.
 export const MESSAGES_URL = 'https://www.wg-gesucht.de/nachrichten.html';
 
 // Selectors checked read-only on the logged-in WG-Gesucht pages on 2026-12-30:
@@ -35,6 +52,57 @@ export const MESSAGES_URL = 'https://www.wg-gesucht.de/nachrichten.html';
 export const CONTACT_LINK_SELECTOR = "a.wgg-btn-primary[href*='nachricht-senden']";
 export const MESSAGE_FIELD_SELECTOR = '#message_input';
 export const SUBMIT_BUTTON_SELECTOR = '#messenger_form button[type=submit]';
+
+// Guard before any click: the logged-in listing must show the contact link and
+// the contact box must show the approved recipient. On a logged-out page the
+// contact box shows "Private:r Nutzer:in" instead of the name, so the guard
+// throws and the worker stops the batch before the contact link is clicked.
+// The adapter maps this marker to `login_required` and releases the draft back
+// to `approved`.
+export const PRE_SEND_GUARD_MARKER = 'PRE_SEND_LOGIN_REQUIRED';
+// Marks the list-page eval that opens the matching conversation thread. The
+// eval schedules the link click on the current tab; the following wait lets
+// the thread page load before the verification eval reads it.
+export const OPEN_THREAD_MARKER = 'WGG_OPEN_THREAD';
+// Thrown by the list-page eval when no conversation matches the ad title.
+// The send click already happened, so the adapter ends terminal
+// `sent_unverified`.
+export const THREAD_NOT_FOUND_MARKER = 'POST_SEND_THREAD_NOT_FOUND';
+
+export const CONTACT_WAIT_MS = 3000;
+export const SEND_WAIT_MS = 3000;
+export const LIST_WAIT_MS = 3500;
+export const THREAD_WAIT_MS = 3500;
+// One extra short wait and read: if the thread page is still loading, the
+// first read sees the list page and the second read after this wait gets the
+// thread payload instead of ending terminal sent_unverified.
+export const THREAD_RETRY_WAIT_MS = 2500;
+// Per-message text cap keeps the bounded payload (two messages, ad card title
+// and text) inside the daemon's 10,000-character eval cap.
+export const THREAD_MESSAGE_TEXT_CAP = 4000;
+
+export function buildPreSendGuardCommand(recipientName: string): string {
+	const wanted = normalizeName(recipientName);
+	return `eval (()=>{const link=document.querySelector(${JSON.stringify(CONTACT_LINK_SELECTOR)});const card=document.querySelector('.contact_box_sticky');const nameEl=card?card.querySelector('b'):null;const norm=(v)=>String(v||'').replace(/\\s+/g,' ').trim().toLowerCase();if(!link||!card||!nameEl||!norm(nameEl.textContent).includes(${JSON.stringify(wanted)})){throw new Error('${PRE_SEND_GUARD_MARKER}')}return 'contact_ready'})()`;
+}
+
+export function buildOpenThreadCommand(listingTitle: string): string {
+	const wanted = normalizeSpace(listingTitle).toLowerCase();
+	return `eval (()=>{/* ${OPEN_THREAD_MARKER} */const want=${JSON.stringify(wanted)};const norm=(v)=>String(v||'').replace(/\\u00a0/g,' ').replace(/\\s+/g,' ').trim().toLowerCase();const pref=(v)=>norm(v).replace(/[\\u2026.]+$/,'').slice(0,40);const items=[...document.querySelectorAll('div.panel-body[data-conversation_id]')];for(const item of items){const titleEl=item.querySelector('.conversations_list_ad_title');const t=norm(titleEl?titleEl.textContent:'');const match=t&&(t.includes(want)||want.includes(t)||(pref(t).length>=20&&pref(t)===pref(want)));if(!match)continue;const link=item.querySelector('a.link-conversation-list[href*="/nachricht.html"]');if(!link)continue;setTimeout(()=>link.click(),100);return {opened:true,conversationId:item.getAttribute('data-conversation_id')}}throw new Error('${THREAD_NOT_FOUND_MARKER}')})()`;
+}
+
+// Bounded verification payload from the open thread page in the same tab: the
+// hidden conversation id, the ad card title and text (recipient), and the last
+// two own (`my_message`) text messages with their text (capped at 4000
+// characters) and the timestamp of their message group. One
+// `.last_message_selector` group can hold several message divs (for example a
+// message with attachments), so the eval walks every own message div in each
+// group that carries `.message_text`. The 4000-character cap keeps two
+// messages plus the 300-character title and 500-character ad card text inside
+// the daemon's 10,000-character eval cap. JSON-encoded by the daemon's
+// compactJson; no tokens, cookies or account identifiers are read.
+export const THREAD_VERIFICATION_EVAL_COMMAND =
+	String.raw`eval (()=>{const norm=(v)=>String(v||'').replace(/\u00a0/g,' ').replace(/\r\n/g,'\n').split('\n').map((l)=>l.replace(/[ \t]+$/g,'')).join('\n').trim();const space=(v)=>String(v||'').replace(/\s+/g,' ').trim();const conv=document.querySelector('input#conversation_id');const card=document.querySelector('.conversation_ad_card');const titleEl=card?card.querySelector('.conversation_ad_card_title'):null;const adCardText=card?space(card.innerText||card.textContent||'').slice(0,500):'';const title=titleEl?space(titleEl.innerText||titleEl.textContent||'').slice(0,300):'';const messages=[];for(const block of Array.from(document.querySelectorAll('#messages_container .last_message_selector'))){const tsEl=block.querySelector('#message_timestamp');const timestamp=space(tsEl?tsEl.innerText||tsEl.textContent||'').slice(0,60);for(const el of Array.from(block.querySelectorAll('div[id^="last_message_id_"]'))){if(!el.classList.contains('message')||!el.classList.contains('my_message'))continue;const textEl=el.querySelector('.message_text');if(!textEl)continue;const id=(el.id||'').replace(/^last_message_id_/,'').slice(0,30);messages.push({id,text:norm(textEl.innerText||textEl.textContent||'').slice(0,4000),timestamp})}}return {conversationId:conv?String(conv.value||'').trim().slice(0,30):'',title,adCardText,messages:messages.slice(-2)}})()`;
 
 // The worker stops the batch, keeps the single tab open and returns
 // human_check_required when one of these URL patterns is reached.
@@ -49,6 +117,7 @@ export type WorkerRunResult = {
 	code?: string;
 	message?: string;
 	output?: string;
+	outputs?: string[];
 	url?: string;
 	title?: string;
 	tabId?: string;
@@ -67,8 +136,16 @@ export type PageReadResult = { status: number; html: string | null };
 
 export type SendPagePort = {
 	readListingHtml(url: string): Promise<PageReadResult>;
-	readMessagesHtml(url: string): Promise<PageReadResult>;
 };
+
+// `logged-in` requires the re-read listing HTML to show the logged-in state
+// and poster name (saved or browser-authenticated HTML). `public` is for the
+// live entrypoint, where the re-read is one plain public HTTP GET without
+// cookies: it still checks liveness, listing id, city, title and contact link,
+// and the batch's own pre-click guard is the login and recipient gate (a
+// logged-out page hides the recipient name, so the guard stops the batch
+// before the contact link is clicked).
+export type ListingCheckMode = 'logged-in' | 'public';
 
 export type GuardedSendOptions = {
 	agent: string;
@@ -76,6 +153,7 @@ export type GuardedSendOptions = {
 	actor?: string;
 	worker: SendWorkerPort;
 	pages: SendPagePort;
+	listingCheck?: ListingCheckMode;
 };
 
 export type GuardedSendResult = {
@@ -90,23 +168,57 @@ export type GuardedSendResult = {
 	title: string;
 };
 
+function normalizeSpace(value: string): string {
+	return value.replace(/\s+/g, ' ').trim();
+}
+
 function normalizeName(value: string): string {
-	return value.replace(/\s+/g, ' ').trim().toLowerCase();
+	return normalizeSpace(value).toLowerCase();
 }
 
 export function detectLoginWall(text: string): boolean {
 	return LOGIN_WALL_PATTERN.test(text);
 }
 
-/** Browser commands that fill the contact form with the exact approved text. */
-export function buildSendCommands(listingUrl: string, messageText: string): string[] {
+/** Browser commands that guard, fill and send the contact form, then verify the thread. */
+export function buildSendCommands(
+	listingUrl: string,
+	messageText: string,
+	recipientName: string,
+	listingTitle: string
+): string[] {
 	return [
 		`goto ${listingUrl}`,
+		buildPreSendGuardCommand(recipientName),
 		`click ${JSON.stringify(CONTACT_LINK_SELECTOR)}`,
-		'wait 3000',
+		`wait ${CONTACT_WAIT_MS}`,
 		`fill ${JSON.stringify(MESSAGE_FIELD_SELECTOR)} ${JSON.stringify(messageText)}`,
-		`click ${JSON.stringify(SUBMIT_BUTTON_SELECTOR)}`
+		`click ${JSON.stringify(SUBMIT_BUTTON_SELECTOR)}`,
+		`wait ${SEND_WAIT_MS}`,
+		`goto ${MESSAGES_URL}`,
+		`wait ${LIST_WAIT_MS}`,
+		buildOpenThreadCommand(listingTitle),
+		`wait ${THREAD_WAIT_MS}`,
+		THREAD_VERIFICATION_EVAL_COMMAND,
+		`wait ${THREAD_RETRY_WAIT_MS}`,
+		THREAD_VERIFICATION_EVAL_COMMAND
 	];
+}
+
+/** The verification payload is the last output of the single send batch. */
+export function extractVerificationOutput(result: WorkerRunResult): string | null {
+	if (Array.isArray(result.outputs) && result.outputs.length > 0) {
+		const last = result.outputs[result.outputs.length - 1];
+		return typeof last === 'string' && last.trim() !== '' ? last : null;
+	}
+	return typeof result.output === 'string' && result.output.trim() !== '' ? result.output : null;
+}
+
+/** True when the batch stopped at the pre-click guard before any click. */
+export function isLoginGateFailure(result: WorkerRunResult): boolean {
+	if (result.ok) return false;
+	const text = `${result.message ?? ''}\n${result.output ?? ''}`;
+	return text.includes(PRE_SEND_GUARD_MARKER);
 }
 
 async function runWorker(
@@ -203,6 +315,7 @@ export async function runGuardedSend(
 		});
 	}
 	const actor = options.actor ?? options.agent;
+	const listingCheck: ListingCheckMode = options.listingCheck ?? 'logged-in';
 
 	// 1. State, approval binding and message hash, before any browser work.
 	assertTransition(record.state, 'sending');
@@ -235,7 +348,7 @@ export async function runGuardedSend(
 	}
 
 	// 3. Re-read the listing and check that it is live, in Karlsruhe city and
-	//    still by the same poster.
+	//    still by the same poster (when the page shows a poster name).
 	let listingRead: PageReadResult;
 	try {
 		listingRead = await options.pages.readListingHtml(ref.url);
@@ -287,23 +400,26 @@ export async function runGuardedSend(
 			{ classification: listing.cityCheck.classification, reason: listing.cityCheck.reason }
 		);
 	}
-	// 4. Login check from the re-read page. Nothing is clicked or changed.
-	//    Checked before the poster comparison because a logged-out page hides
-	//    the poster name.
-	if (!listing.isLoggedIn || listing.contactRequiresLogin) {
-		ledger.recordEvent(record.id, {
-			event: 'login_required',
-			reason: 'listing page shows a login gate or a logged-out state',
-			actor,
-			metadata: { isLoggedIn: listing.isLoggedIn, contactRequiresLogin: listing.contactRequiresLogin }
-		});
-		throw new HousingToolsetError(
-			'login_required',
-			'not logged in on WG-Gesucht; log in in Chrome, then send the same approved draft again',
-			{ requestId: record.id, state: record.state, isLoggedIn: listing.isLoggedIn, contactRequiresLogin: listing.contactRequiresLogin }
-		);
+	// 4. Login and poster check from the re-read page. In `public` mode the
+	//    re-read is a logged-out public GET: the poster name is hidden, so the
+	//    batch's pre-click guard checks the logged-in contact box and recipient
+	//    before any click. A poster name that is shown is still compared.
+	if (listingCheck === 'logged-in') {
+		if (!listing.isLoggedIn || listing.contactRequiresLogin) {
+			ledger.recordEvent(record.id, {
+				event: 'login_required',
+				reason: 'listing page shows a login gate or a logged-out state',
+				actor,
+				metadata: { isLoggedIn: listing.isLoggedIn, contactRequiresLogin: listing.contactRequiresLogin }
+			});
+			throw new HousingToolsetError(
+				'login_required',
+				'not logged in on WG-Gesucht; log in in Chrome, then send the same approved draft again',
+				{ requestId: record.id, state: record.state, isLoggedIn: listing.isLoggedIn, contactRequiresLogin: listing.contactRequiresLogin }
+			);
+		}
 	}
-	if (normalizeName(listing.posterName ?? '') !== normalizeName(record.recipient_name)) {
+	if (listing.posterName && normalizeName(listing.posterName) !== normalizeName(record.recipient_name)) {
 		failPreSend(ledger, record, 'poster_mismatch', 'poster on the listing page differs from the draft recipient', actor, {
 			draftRecipient: record.recipient_name
 		});
@@ -315,93 +431,65 @@ export async function runGuardedSend(
 		failPreSend(ledger, record, 'contact_form_missing', 'listing page has no contact link', actor);
 	}
 
-	// 5. Open the listing in the one agent tab and check the visible page.
-	const opened = await runWorker(options.worker, options.agent, [`goto ${ref.url}`, 'get text']);
-	if (!opened.ok) {
-		const challenge = challengeFromWorker(opened, ref.url);
-		if (challenge) {
-			pauseForHuman(ledger, record, challenge, 'open_listing', actor);
-			throw new HousingToolsetError('human_check_required', HUMAN_CHECK_MESSAGE, {
-				requestId: record.id,
-				state: record.state,
-				blockedUrl: challenge.blockedUrl,
-				pageTitle: challenge.pageTitle
-			});
-		}
-		ledger.recordEvent(record.id, {
-			event: 'send_error',
-			reason: `browser worker error before send: ${opened.code ?? 'tool_error'}`,
-			actor,
-			metadata: { stage: 'open_listing', code: opened.code ?? 'tool_error' }
-		});
-		ledger.markFailed(record.id, { reason: `browser worker error before send: ${opened.code ?? 'tool_error'}`, actor });
-		throw new HousingToolsetError('send_failed', 'browser worker failed before anything was filled or clicked', {
-			requestId: record.id,
-			state: 'failed',
-			code: opened.code ?? 'tool_error'
-		});
-	}
-	const openedChallenge = challengeFromWorker(opened, ref.url);
-	if (openedChallenge) {
-		pauseForHuman(ledger, record, openedChallenge, 'open_listing', actor);
-		throw new HousingToolsetError('human_check_required', HUMAN_CHECK_MESSAGE, {
-			requestId: record.id,
-			state: record.state,
-			blockedUrl: openedChallenge.blockedUrl,
-			pageTitle: openedChallenge.pageTitle
-		});
-	}
-	if (detectLoginWall(opened.output ?? '')) {
-		ledger.recordEvent(record.id, {
-			event: 'login_required',
-			reason: 'listing page in the browser shows a login wall',
-			actor
-		});
-		throw new HousingToolsetError('login_required', 'not logged in on WG-Gesucht; log in in Chrome, then send again', {
-			requestId: record.id,
-			state: record.state
-		});
-	}
-
-	// 6. Take the approval lock: approved -> sending. A duplicate or concurrent
-	//    call fails here, before the form is filled or the send button clicked.
+	// 5. Take the approval lock: approved -> sending. A duplicate or concurrent
+	//    call fails here, before the form is touched.
 	ledger.beginSend(record.id, { approvalRef: record.approval_ref, actor });
 
-	// 7. Fill WG-Gesucht's own contact form with the exact approved text and
-	//    click the visible send button. The worker owns one tab per batch and
-	//    closes it afterwards, so the fill and the click run in the same batch.
+	// 6. One worker batch in one tab: open the listing, run the pre-click
+	//    guard, open the contact form, fill the exact approved text, click the
+	//    visible send button, open the conversation list, open the matching
+	//    thread page and read its verification payload from the same tab.
 	//    From the first command of this batch on, the outcome is uncertain
-	//    unless the thread is verified in the platform's own messages page.
-	const send = await runWorker(options.worker, options.agent, buildSendCommands(ref.url, record.message_text));
-	const sendChallenge = challengeFromWorker(send, ref.url);
-	if (sendChallenge) {
-		pauseForHuman(ledger, record, sendChallenge, 'send_batch', actor);
+	//    unless the thread is verified in the platform's own thread page.
+	const batch = await runWorker(
+		options.worker,
+		options.agent,
+		buildSendCommands(ref.url, record.message_text, record.recipient_name, listing.title)
+	);
+
+	const batchChallenge = challengeFromWorker(batch, ref.url);
+	if (batchChallenge) {
+		pauseForHuman(ledger, record, batchChallenge, 'send_batch', actor);
 		ledger.markSentUnverified(record.id, {
-			reason: 'a human check page appeared while filling or sending; outcome unverified',
+			reason: 'a human check page appeared while opening, filling or sending; outcome unverified',
 			actor
 		});
 		throw new HousingToolsetError('human_check_required', HUMAN_CHECK_MESSAGE, {
 			requestId: record.id,
 			state: 'sent_unverified',
-			blockedUrl: sendChallenge.blockedUrl,
-			pageTitle: sendChallenge.pageTitle
+			blockedUrl: batchChallenge.blockedUrl,
+			pageTitle: batchChallenge.pageTitle
 		});
 	}
-	if (!send.ok) {
+	// The pre-click guard failed: Chrome is logged out, or the listing does not
+	// show the approved recipient. Nothing was clicked, filled or sent, so the
+	// draft goes back to approved and can be sent again after login.
+	if (isLoginGateFailure(batch)) {
+		ledger.releaseLoginRequired(record.id, {
+			reason: 'login required or approved recipient not shown before any click: pre-send guard failed',
+			actor
+		});
+		throw new HousingToolsetError(
+			'login_required',
+			'not logged in on WG-Gesucht or the listing does not show the approved recipient; log in in Chrome, then send the same approved draft again',
+			{ requestId: record.id, state: 'approved', code: batch.code ?? 'tool_error' }
+		);
+	}
+	if (!batch.ok) {
 		ledger.recordEvent(record.id, {
 			event: 'send_error',
-			reason: `browser worker error in the send batch: ${send.code ?? 'tool_error'}`,
+			reason: `browser worker error in the send batch: ${batch.code ?? 'tool_error'}`,
 			actor,
-			metadata: { stage: 'send_batch', code: send.code ?? 'tool_error' }
+			metadata: { stage: 'send_batch', code: batch.code ?? 'tool_error' }
 		});
 		ledger.markSentUnverified(record.id, {
-			reason: `send batch outcome uncertain: ${send.code ?? 'tool_error'}`,
+			reason: `send batch outcome uncertain: ${batch.code ?? 'tool_error'}`,
 			actor
 		});
 		throw new HousingToolsetError(
 			'sent_unverified',
 			'the send batch failed; the outcome is uncertain and the request is terminal without retry',
-			{ requestId: record.id, state: 'sent_unverified', code: send.code ?? 'tool_error' }
+			{ requestId: record.id, state: 'sent_unverified', code: batch.code ?? 'tool_error' }
 		);
 	}
 	ledger.recordEvent(record.id, {
@@ -411,69 +499,31 @@ export async function runGuardedSend(
 		metadata: { approvalRef: record.approval_ref, messageSha256: record.message_sha256 }
 	});
 
-	// 9. Verify in WG-Gesucht's own messages page. A toast or button state is
-	//    never accepted as proof.
-	const nav = await runWorker(options.worker, options.agent, [`goto ${MESSAGES_URL}`, 'get text']);
-	const navChallenge = challengeFromWorker(nav, MESSAGES_URL);
-	if (navChallenge) {
-		pauseForHuman(ledger, record, navChallenge, 'verify_thread', actor);
+	// 7. Verify in the platform's own thread page using the bounded payload the
+	//    batch read from the same tab. A toast or button state is never
+	//    accepted as proof; a truncated or malformed payload never verifies.
+	const rawVerification = extractVerificationOutput(batch);
+	const payload = parseThreadVerificationPayload(rawVerification);
+	if (!payload) {
 		ledger.markSentUnverified(record.id, {
-			reason: 'a human check page appeared while opening the messages page; outcome unverified',
-			actor
-		});
-		throw new HousingToolsetError('human_check_required', HUMAN_CHECK_MESSAGE, {
-			requestId: record.id,
-			state: 'sent_unverified',
-			blockedUrl: navChallenge.blockedUrl,
-			pageTitle: navChallenge.pageTitle
-		});
-	}
-	if (!nav.ok) {
-		ledger.markSentUnverified(record.id, {
-			reason: `could not open the messages page after send: ${nav.code ?? 'tool_error'}`,
+			reason: 'the thread verification payload was missing or invalid; outcome unverified',
 			actor
 		});
 		throw new HousingToolsetError(
 			'sent_unverified',
-			'the message could not be verified in the messages page; the request is terminal and will not retry',
-			{ requestId: record.id, state: 'sent_unverified', code: nav.code ?? 'tool_error' }
+			'the send batch returned no usable thread verification payload; the outcome is unverified and the request is terminal',
+			{ requestId: record.id, state: 'sent_unverified', reason: 'verification_payload_invalid' }
 		);
 	}
-	if (detectLoginWall(nav.output ?? '')) {
-		ledger.markSentUnverified(record.id, {
-			reason: 'the messages page showed a login wall; outcome unverified',
-			actor
-		});
-		throw new HousingToolsetError('sent_unverified', 'the messages page showed a login wall; outcome unverified', {
-			requestId: record.id,
-			state: 'sent_unverified'
-		});
-	}
 
-	let messagesRead: PageReadResult;
-	try {
-		messagesRead = await options.pages.readMessagesHtml(MESSAGES_URL);
-	} catch {
-		messagesRead = { status: 0, html: null };
-	}
-	const verification =
-		messagesRead && messagesRead.status === 200 && messagesRead.html
-			? verifyMessageInThreads(messagesRead.html, {
-					recipientName: record.recipient_name,
-					listingTitle: listing.title,
-					messageText: record.message_text
-				})
-			: {
-					found: false,
-					threadUrl: null,
-					conversationId: null,
-					messageId: null,
-					messageTimestamp: null,
-					reason: 'messages_page_unavailable'
-				};
+	const verification = verifyThreadPayload(payload, {
+		recipientName: record.recipient_name,
+		listingTitle: listing.title,
+		messageText: record.message_text
+	});
 
 	if (!verification.found || !verification.threadUrl) {
-		const reason = `sent message not found in the messages page (${verification.reason ?? 'not_found'})`;
+		const reason = `sent message not found in the thread page (${verification.reason ?? 'not_found'})`;
 		ledger.markSentUnverified(record.id, { reason, actor });
 		throw new HousingToolsetError(
 			'sent_unverified',
@@ -482,7 +532,7 @@ export async function runGuardedSend(
 		);
 	}
 
-	// 10. Record the thread, then mark verified.
+	// 8. Record the thread, then mark verified.
 	ledger.markSent(record.id, {
 		sentAt: verification.messageTimestamp ?? undefined,
 		conversationId: verification.conversationId ?? undefined,
