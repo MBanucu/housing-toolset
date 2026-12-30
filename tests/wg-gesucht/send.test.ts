@@ -289,34 +289,35 @@ test('happy path: guard, send and thread verification run in exactly one worker 
 
 		const commands = calls[0].commands;
 		assert.equal(commands[0], `goto ${LISTING_URL}`);
-		assert.equal(commands[1], buildPreSendGuardCommand(RECIPIENT));
-		assert.ok(commands[1].includes(PRE_SEND_GUARD_MARKER));
-		assert.ok(commands[1].includes(JSON.stringify(RECIPIENT.toLowerCase())));
-		assert.equal(commands[2], `click ${JSON.stringify(CONTACT_LINK_SELECTOR)}`);
-		assert.equal(commands[3], 'wait 3000');
-		assert.equal(commands[4], `fill ${JSON.stringify(MESSAGE_FIELD_SELECTOR)} ${JSON.stringify(MESSAGE)}`);
-		assert.equal(commands[5], `click ${JSON.stringify(SUBMIT_BUTTON_SELECTOR)}`);
-		assert.equal(commands[6], 'wait 3000');
-		assert.equal(commands[7], `goto ${MESSAGES_URL}`);
-		assert.equal(commands[8], 'wait 3500');
-		assert.equal(commands[9], buildOpenThreadCommand(LISTING_TITLE));
-		assert.ok(commands[9].includes(OPEN_THREAD_MARKER));
-		assert.ok(commands[9].includes('div.panel-body[data-conversation_id]'));
-		assert.ok(commands[9].includes('.conversations_list_ad_title'));
-		assert.ok(commands[9].includes('/nachricht.html'));
-		assert.ok(commands[9].includes(THREAD_NOT_FOUND_MARKER));
-		assert.equal(commands[10], 'wait 3500');
-		assert.equal(commands[11], THREAD_VERIFICATION_EVAL_COMMAND);
-		assert.ok(commands[11].includes('#conversation_id'));
-		assert.ok(commands[11].includes('.conversation_ad_card_title'));
-		assert.ok(commands[11].includes('my_message'));
-		assert.ok(commands[11].includes('.message_text'));
-		assert.ok(commands[11].includes('#message_timestamp'));
-		assert.ok(commands[11].includes(`.slice(0,${THREAD_MESSAGE_TEXT_CAP})`));
-		assert.ok(!commands[11].includes('.slice(0,6000)'));
+		assert.equal(commands[1], 'wait 3000');
+		assert.equal(commands[2], buildPreSendGuardCommand(RECIPIENT));
+		assert.ok(commands[2].includes(PRE_SEND_GUARD_MARKER));
+		assert.ok(commands[2].includes(JSON.stringify(RECIPIENT.toLowerCase())));
+		assert.equal(commands[3], `click ${JSON.stringify(CONTACT_LINK_SELECTOR)}`);
+		assert.equal(commands[4], 'wait 3000');
+		assert.equal(commands[5], `fill ${JSON.stringify(MESSAGE_FIELD_SELECTOR)} ${JSON.stringify(MESSAGE)}`);
+		assert.equal(commands[6], `click ${JSON.stringify(SUBMIT_BUTTON_SELECTOR)}`);
+		assert.equal(commands[7], 'wait 3000');
+		assert.equal(commands[8], `goto ${MESSAGES_URL}`);
+		assert.equal(commands[9], 'wait 3500');
+		assert.equal(commands[10], buildOpenThreadCommand(LISTING_TITLE));
+		assert.ok(commands[10].includes(OPEN_THREAD_MARKER));
+		assert.ok(commands[10].includes('div.panel-body[data-conversation_id]'));
+		assert.ok(commands[10].includes('.conversations_list_ad_title'));
+		assert.ok(commands[10].includes('/nachricht.html'));
+		assert.ok(commands[10].includes(THREAD_NOT_FOUND_MARKER));
+		assert.equal(commands[11], 'wait 3500');
+		assert.equal(commands[12], THREAD_VERIFICATION_EVAL_COMMAND);
+		assert.ok(commands[12].includes('#conversation_id'));
+		assert.ok(commands[12].includes('.conversation_ad_card_title'));
+		assert.ok(commands[12].includes('my_message'));
+		assert.ok(commands[12].includes('.message_text'));
+		assert.ok(commands[12].includes('#message_timestamp'));
+		assert.ok(commands[12].includes(`.slice(0,${THREAD_MESSAGE_TEXT_CAP})`));
+		assert.ok(!commands[12].includes('.slice(0,6000)'));
 		// One retry read after a short wait covers a slow thread page load.
-		assert.equal(commands[12], `wait ${THREAD_RETRY_WAIT_MS}`);
-		assert.equal(commands[13], THREAD_VERIFICATION_EVAL_COMMAND);
+		assert.equal(commands[13], `wait ${THREAD_RETRY_WAIT_MS}`);
+		assert.equal(commands[14], THREAD_VERIFICATION_EVAL_COMMAND);
 		assert.equal(commands.filter((line) => line === THREAD_VERIFICATION_EVAL_COMMAND).length, 2);
 		assert.equal(commands.filter((line) => line === `goto ${MESSAGES_URL}`).length, 1);
 		assert.ok(!commands.some((line) => line === 'goto https://www.wg-gesucht.de/nachrichten.html' && line.includes('nachricht.html?')));
@@ -1034,6 +1035,7 @@ test('contact selectors scope to the unique visible link and the fixture mirrors
 	const commands = buildSendCommands(LISTING_URL, MESSAGE, RECIPIENT, LISTING_TITLE);
 	assert.deepEqual(commands, [
 		`goto ${LISTING_URL}`,
+		'wait 3000',
 		buildPreSendGuardCommand(RECIPIENT),
 		`click ${JSON.stringify(CONTACT_LINK_SELECTOR)}`,
 		'wait 3000',
@@ -1302,7 +1304,7 @@ test('classifySendBatchFailure records pre-click contact-link ambiguity separate
 		commands,
 		MESSAGE
 	);
-	assert.equal(strict.failedCommandIndex, 2);
+	assert.equal(strict.failedCommandIndex, 3);
 	assert.equal(strict.failedCommandKind, 'click');
 	assert.equal(strict.failureStage, 'contact_click_not_executed');
 	assert.equal(strict.preSendProof, true);
@@ -1310,22 +1312,22 @@ test('classifySendBatchFailure records pre-click contact-link ambiguity separate
 
 	// A guard eval failure is before the contact click too.
 	const guard = classifySendBatchFailure(
-		{ ok: false, code: 'tool_error', message: `✗ step 0: ${commands[1]} — ReferenceError: document is not defined` },
+		{ ok: false, code: 'tool_error', message: `✗ step 0: ${commands[2]} — ReferenceError: document is not defined` },
 		commands,
 		MESSAGE
 	);
-	assert.equal(guard.failedCommandIndex, 1);
+	assert.equal(guard.failedCommandIndex, 2);
 	assert.equal(guard.failedCommandKind, 'eval');
 	assert.equal(guard.failureStage, 'before_contact_click');
 	assert.equal(guard.preSendProof, true);
 
 	// A failure after the submit click (for example the open-thread eval) is never pre-send proof.
 	const post = classifySendBatchFailure(
-		{ ok: false, code: 'tool_error', message: `✗ step 8: ${commands[9]} — Error: POST_SEND_THREAD_NOT_FOUND` },
+		{ ok: false, code: 'tool_error', message: `✗ step 8: ${commands[10]} — Error: POST_SEND_THREAD_NOT_FOUND` },
 		commands,
 		MESSAGE
 	);
-	assert.equal(post.failedCommandIndex, 9);
+	assert.equal(post.failedCommandIndex, 10);
 	assert.equal(post.failureStage, 'after_contact_click');
 	assert.equal(post.preSendProof, false);
 

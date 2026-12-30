@@ -65,6 +65,7 @@ export const CONTACT_LINK_SELECTOR = WG_CONTACT_LINK_SELECTOR;
 export const MESSAGE_FIELD_SELECTOR = '#message_input';
 export const SUBMIT_BUTTON_SELECTOR = '#messenger_form button[type=submit]';
 
+export const LISTING_LOAD_WAIT_MS = 3000;
 // Guard before any click: the logged-in listing must show exactly one visible
 // contact link (Playwright strict mode needs a unique click target) and a
 // visible approved recipient name. On a logged-out page the contact box shows
@@ -201,6 +202,7 @@ export function buildSendCommands(
 ): string[] {
 	return [
 		`goto ${listingUrl}`,
+		`wait ${LISTING_LOAD_WAIT_MS}`,
 		buildPreSendGuardCommand(recipientName),
 		`click ${JSON.stringify(CONTACT_LINK_SELECTOR)}`,
 		`wait ${CONTACT_WAIT_MS}`,
@@ -257,13 +259,13 @@ export function classifySendBatchFailure(
 	let failureStage: 'before_contact_click' | 'contact_click_not_executed' | 'after_contact_click' | 'unknown' =
 		'unknown';
 	let preSendProof = false;
-	if (strictProof && failedCommandIndex === 2) {
+	if (strictProof && failedCommandIndex === 3) {
 		failureStage = 'contact_click_not_executed';
 		preSendProof = true;
-	} else if (failedCommandIndex === 0 || failedCommandIndex === 1) {
+	} else if (failedCommandIndex === 0 || failedCommandIndex === 1 || failedCommandIndex === 2) {
 		failureStage = 'before_contact_click';
 		preSendProof = true;
-	} else if (failedCommandIndex !== null && failedCommandIndex >= 2) {
+	} else if (failedCommandIndex !== null && failedCommandIndex >= 3) {
 		failureStage = 'after_contact_click';
 	}
 	return {
