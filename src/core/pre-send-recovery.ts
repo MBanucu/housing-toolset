@@ -18,6 +18,22 @@ export const RECOVERABLE_WG_CONTACT_LINK_SELECTORS = [
 	WG_CONTACT_LINK_SELECTOR
 ] as const;
 
+// The legacy fallback (rows whose send_error predates stored preSendProof)
+// is pinned to the one approved pre-click record: Weststadt draft
+// de3a3366-0ef1-4851-9987-d8cea39e5851 and its send_started timestamp. No other
+// sent_unverified row without stored preSendProof can use recovery.
+export const PINNED_LEGACY_PRE_CLICK_RECOVERY = {
+	requestId: 'de3a3366-0ef1-4851-9987-d8cea39e5851',
+	sendStartedAt: '2026-12-30T10:04:52.549Z'
+} as const;
+
+export function isPinnedLegacyPreClickRecovery(requestId: string, sendStartedAt: string): boolean {
+	return (
+		requestId === PINNED_LEGACY_PRE_CLICK_RECOVERY.requestId &&
+		sendStartedAt === PINNED_LEGACY_PRE_CLICK_RECOVERY.sendStartedAt
+	);
+}
+
 export type WorkerFailedCommand = {
 	step: number;
 	command: string;

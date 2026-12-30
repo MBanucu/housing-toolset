@@ -224,7 +224,16 @@ test('CLI recover-pre-send returns a proven pre-click sent_unverified draft to a
 				event: 'send_error',
 				reason: 'browser worker error in the send batch: tool_error',
 				actor: 'freebuff-27',
-				metadata: { stage: 'send_batch', code: 'tool_error' }
+				metadata: {
+					stage: 'send_batch',
+					code: 'tool_error',
+					failedCommandIndex: 2,
+					failedCommandKind: 'click',
+					failureStage: 'contact_click_not_executed',
+					preSendProof: true,
+					workerStep: 1,
+					workerError
+				}
 			});
 			ledger.markSentUnverified(id, { reason: 'send batch outcome uncertain: tool_error', actor: 'freebuff-27' });
 		} finally {

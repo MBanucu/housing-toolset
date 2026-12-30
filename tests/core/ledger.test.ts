@@ -10,6 +10,10 @@ import { test } from 'node:test';
 import { HousingToolsetError, isHousingToolsetError } from '../../src/core/errors.ts';
 import { HousingLedger, sanitizeMetadata, sha256Hex } from '../../src/core/ledger.ts';
 import {
+	PINNED_LEGACY_PRE_CLICK_RECOVERY,
+	isPinnedLegacyPreClickRecovery
+} from '../../src/core/pre-send-recovery.ts';
+import {
 	ALLOWED_TRANSITIONS,
 	REQUEST_STATES,
 	assertTransition,
@@ -543,13 +547,17 @@ type RecoverySeed = {
 	failureMeta?: Record<string, unknown>;
 	eventsBeforeUnverified?: (ledger: HousingLedger, id: string) => void;
 	skipSendError?: boolean;
+	approvalRef?: string;
+	listingId?: string;
 };
 
 function seedUnverifiedForRecovery(ledger: HousingLedger, options: RecoverySeed = {}): string {
-	const prepared = ledger.prepare(WG_DRAFT, { actor: 'freebuff-27' });
+	const draft = { ...WG_DRAFT, listingId: options.listingId ?? WG_DRAFT.listingId };
+	const prepared = ledger.prepare(draft, { actor: 'freebuff-27' });
 	const id = prepared.request.id;
-	ledger.approve(id, WG_APPROVAL, { actor: 'michael' });
-	ledger.beginSend(id, { approvalRef: WG_APPROVAL.approvalRef, actor: 'freebuff-27' });
+	const approval = { ...WG_APPROVAL, approvalRef: options.approvalRef ?? WG_APPROVAL.approvalRef };
+	ledger.approve(id, approval, { actor: 'michael' });
+	ledger.beginSend(id, { approvalRef: approval.approvalRef, actor: 'freebuff-27' });
 	if (options.eventsBeforeUnverified) options.eventsBeforeUnverified(ledger, id);
 	const metadata = options.legacy
 		? { stage: 'send_batch', code: 'tool_error' }
@@ -590,50 +598,147 @@ function workerLogLinesFor(ledger: HousingLedger, id: string, options: { agent?:
 	];
 }
 
-test('recoverPreSendFailure returns a pre-click sent_unverified draft to approved with worker error and log evidence in the audit row', () => {
-	for (const legacy of [true, false]) {
-		withLedger((ledger) => {
-			const id = seedUnverifiedForRecovery(ledger, { legacy });
-			const logLines = workerLogLinesFor(ledger, id);
-			const recovered = ledger.recoverPreSendFailure(id, {
-				workerError: STRICT_CONTACT_ERROR,
-				workerLogLines: logLines,
-				reason: 'narrow recovery approved in #3505/#3507: contact-link click was rejected before any click',
-				actor: 'freebuff-27',
-				recoveryRef: 'room-messages-3505-3507'
-			});
-			assert.equal(recovered.state, 'approved', `legacy=${legacy}`);
-			assert.equal(recovered.last_error, null, `legacy=${legacy}`);
-			assert.equal(recovered.approval_ref, WG_APPROVAL.approvalRef, `legacy=${legacy}`);
-			assert.equal(recovered.message_sha256, MESSAGE_HASH, `legacy=${legacy}`);
-			assert.equal(recovered.sent_at, null, `legacy=${legacy}`);
-
-			const audit = ledger.auditEvents(id);
-			const last = audit.at(-1)!;
-			assert.equal(last.event, 'recovered_pre_send', `legacy=${legacy}`);
-			assert.equal(last.previous_state, 'sent_unverified', `legacy=${legacy}`);
-			assert.equal(last.new_state, 'approved', `legacy=${legacy}`);
-			assert.equal(last.actor, 'freebuff-27', `legacy=${legacy}`);
-			const metadata = JSON.parse(last.metadata) as Record<string, any>;
-			assert.equal(metadata.recoveryRef, 'room-messages-3505-3507', `legacy=${legacy}`);
-			assert.equal(metadata.proof.kind, 'contact_click_not_executed', `legacy=${legacy}`);
-			assert.equal(metadata.proof.matchedElements, 3, `legacy=${legacy}`);
-			assert.equal(metadata.proof.clickExecuted, false, `legacy=${legacy}`);
-			assert.equal(metadata.proof.fillOrSubmitExecuted, false, `legacy=${legacy}`);
-			assert.match(metadata.workerError, /matched 3 elements/, `legacy=${legacy}`);
-			assert.equal(metadata.workerLogEvidence.tabId, '1233002878', `legacy=${legacy}`);
-			assert.equal(metadata.workerLogEvidence.agent, 'freebuff-27', `legacy=${legacy}`);
-			assert.equal(metadata.workerLogEvidence.commandCount, 14, `legacy=${legacy}`);
-			assert.equal(metadata.auditEvidence.sentAt, null, `legacy=${legacy}`);
-			assert.equal(metadata.auditEvidence.verifiedAt, null, `legacy=${legacy}`);
-			assert.equal(metadata.auditEvidence.conversationId, null, `legacy=${legacy}`);
-			assert.equal(metadata.auditEvidence.platformMessageId, null, `legacy=${legacy}`);
-
-			// The recovered draft is usable again, but terminal states stay blocked for normal APIs.
-			const sending = ledger.beginSend(id, { approvalRef: WG_APPROVAL.approvalRef, actor: 'freebuff-27' });
-			assert.equal(sending.state, 'sending', `legacy=${legacy}`);
+test('recoverPreSendFailure returns a stored-proof pre-click sent_unverified draft to approved with worker error and log evidence in the audit row', () => {
+	withLedger((ledger) => {
+		const id = seedUnverifiedForRecovery(ledger, { legacy: false });
+		const logLines = workerLogLinesFor(ledger, id);
+		const recovered = ledger.recoverPreSendFailure(id, {
+			workerError: STRICT_CONTACT_ERROR,
+			workerLogLines: logLines,
+			reason: 'narrow recovery approved in #3505/#3507: contact-link click was rejected before any click',
+			actor: 'freebuff-27',
+			recoveryRef: 'room-messages-3505-3507'
 		});
+		assert.equal(recovered.state, 'approved');
+		assert.equal(recovered.last_error, null);
+		assert.equal(recovered.approval_ref, WG_APPROVAL.approvalRef);
+		assert.equal(recovered.message_sha256, MESSAGE_HASH);
+		assert.equal(recovered.sent_at, null);
+
+		const audit = ledger.auditEvents(id);
+		const last = audit.at(-1)!;
+		assert.equal(last.event, 'recovered_pre_send');
+		assert.equal(last.previous_state, 'sent_unverified');
+		assert.equal(last.new_state, 'approved');
+		assert.equal(last.actor, 'freebuff-27');
+		const metadata = JSON.parse(last.metadata) as Record<string, any>;
+		assert.equal(metadata.recoveryRef, 'room-messages-3505-3507');
+		assert.equal(metadata.proof.kind, 'contact_click_not_executed');
+		assert.equal(metadata.proof.matchedElements, 3);
+		assert.equal(metadata.proof.clickExecuted, false);
+		assert.equal(metadata.proof.fillOrSubmitExecuted, false);
+		assert.match(metadata.workerError, /matched 3 elements/);
+		assert.equal(metadata.workerLogEvidence.tabId, '1233002878');
+		assert.equal(metadata.workerLogEvidence.agent, 'freebuff-27');
+		assert.equal(metadata.workerLogEvidence.commandCount, 14);
+		assert.equal(metadata.auditEvidence.sentAt, null);
+		assert.equal(metadata.auditEvidence.verifiedAt, null);
+		assert.equal(metadata.auditEvidence.conversationId, null);
+		assert.equal(metadata.auditEvidence.platformMessageId, null);
+
+		// The recovered draft is usable again, but terminal states stay blocked for normal APIs.
+		const sending = ledger.beginSend(id, { approvalRef: WG_APPROVAL.approvalRef, actor: 'freebuff-27' });
+		assert.equal(sending.state, 'sending');
+	});
+});
+
+function seedPinnedWeststadtLegacy(ledger: HousingLedger): { id: string; logLines: string[] } {
+	// Build a legacy (no preSendProof) sent_unverified row with the pinned Weststadt
+	// draft id and send_started timestamp. Raw INSERTs are allowed because only
+	// UPDATE/DELETE on audit_events are blocked by the append-only triggers.
+	const sourceId = seedUnverifiedForRecovery(ledger, {
+		legacy: true,
+		approvalRef: 'room-messages-legacy-source',
+		listingId: '14491386'
+	});
+	const source = ledger.get(sourceId)!;
+	const audit = ledger.auditEvents(sourceId);
+	const pinnedId = PINNED_LEGACY_PRE_CLICK_RECOVERY.requestId;
+	const pinnedTimes: Record<string, string> = {
+		send_started: PINNED_LEGACY_PRE_CLICK_RECOVERY.sendStartedAt,
+		send_error: '2026-12-30T10:04:58.027Z',
+		sent_unverified: '2026-12-30T10:04:58.048Z'
+	};
+	const db = new DatabaseSync(ledger.dbPath);
+	try {
+		db.prepare(
+			`INSERT INTO requests (id, platform, listing_url, listing_id, recipient_name, purpose, message_text, message_sha256, state, approval_ref, approver, approved_at, created_at, updated_at, sent_at, verified_at, verified_thread_url, conversation_id, platform_message_id, last_error)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'sent_unverified', 'room-messages-3408-3434', ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, ?)`
+		).run(
+			pinnedId,
+			source.platform,
+			WG_DRAFT.listingUrl,
+			WG_DRAFT.listingId,
+			source.recipient_name,
+			source.purpose,
+			source.message_text,
+			source.message_sha256,
+			source.approver,
+			source.approved_at,
+			PINNED_LEGACY_PRE_CLICK_RECOVERY.sendStartedAt,
+			PINNED_LEGACY_PRE_CLICK_RECOVERY.sendStartedAt,
+			source.last_error
+		);
+		for (const event of audit) {
+			db.prepare(
+				`INSERT INTO audit_events (request_id, previous_state, new_state, event, actor, reason, metadata, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+			).run(
+				pinnedId,
+				event.previous_state,
+				event.new_state,
+				event.event,
+				event.actor,
+				event.reason,
+				event.metadata,
+				pinnedTimes[event.event] ?? event.created_at
+			);
+		}
+	} finally {
+		db.close();
 	}
+	return {
+		id: pinnedId,
+		logLines: [
+			JSON.stringify({ at: '2026-12-30T10:04:52.568Z', pid: 13636, event: 'operation_start', agent: 'freebuff-27', lines: 14 }),
+			JSON.stringify({ at: '2026-12-30T10:04:57.403Z', pid: 13636, event: 'tab_owned', agent: 'freebuff-27', tabId: '1233002878' }),
+			JSON.stringify({ at: '2026-12-30T10:04:58.015Z', pid: 13636, event: 'tab_closed', agent: 'freebuff-27', tabId: '1233002878' })
+		]
+	};
+}
+
+test('pinned legacy fallback recovers only the single Weststadt record with its exact send_started timestamp', () => {
+	assert.equal(
+		isPinnedLegacyPreClickRecovery(
+			PINNED_LEGACY_PRE_CLICK_RECOVERY.requestId,
+			PINNED_LEGACY_PRE_CLICK_RECOVERY.sendStartedAt
+		),
+		true
+	);
+	assert.equal(isPinnedLegacyPreClickRecovery('another-draft', PINNED_LEGACY_PRE_CLICK_RECOVERY.sendStartedAt), false);
+	assert.equal(isPinnedLegacyPreClickRecovery(PINNED_LEGACY_PRE_CLICK_RECOVERY.requestId, '2026-12-30T10:04:52.550Z'), false);
+
+	withLedger((ledger) => {
+		const pinned = seedPinnedWeststadtLegacy(ledger);
+		const recovered = ledger.recoverPreSendFailure(pinned.id, {
+			workerError: STRICT_CONTACT_ERROR,
+			workerLogLines: pinned.logLines,
+			reason: 'one-off audited recovery approved in #3505/#3507',
+			actor: 'freebuff-27',
+			recoveryRef: 'room-messages-3505-3507'
+		});
+		assert.equal(recovered.state, 'approved');
+		assert.equal(recovered.approval_ref, 'room-messages-3408-3434');
+		assert.equal(recovered.last_error, null);
+		const last = ledger.auditEvents(pinned.id).at(-1)!;
+		assert.equal(last.event, 'recovered_pre_send');
+		assert.equal(last.previous_state, 'sent_unverified');
+		assert.equal(last.new_state, 'approved');
+		const metadata = JSON.parse(last.metadata) as Record<string, any>;
+		assert.equal(metadata.proof.kind, 'contact_click_not_executed');
+		assert.equal(metadata.proof.matchedElements, 3);
+		assert.match(metadata.workerError, /matched 3 elements/);
+		assert.equal(metadata.workerLogEvidence.tabId, '1233002878');
+	});
 });
 
 test('recoverPreSendFailure rejects post-click failures, unknown failures and every recovery after a real send attempt', () => {
@@ -677,9 +782,16 @@ test('recoverPreSendFailure rejects post-click failures, unknown failures and ev
 		}
 	});
 	// Legacy row plus a post-send worker error does not satisfy the strict click proof.
-	reject('legacy row with POST_SEND_THREAD_NOT_FOUND error', { legacy: true }, { workerError: POST_CLICK_ERROR }, 'validation_error');
+	reject('legacy row with POST_SEND_THREAD_NOT_FOUND error', { legacy: true, approvalRef: 'room-messages-legacy-other' }, { workerError: POST_CLICK_ERROR }, 'invalid_transition');
+	// A different legacy draft cannot be recovered even with caller-supplied strict error text and valid-looking log evidence.
+	reject(
+		'different legacy draft with caller-supplied strict click error',
+		{ legacy: true, approvalRef: 'room-messages-legacy-other' },
+		{},
+		'invalid_transition'
+	);
 	// Generic worker errors prove nothing.
-	reject('legacy row with generic worker error', { legacy: true }, { workerError: 'browser worker crashed' }, 'validation_error');
+	reject('legacy row with generic worker error', { legacy: true, approvalRef: 'room-messages-legacy-other' }, { workerError: 'browser worker crashed' }, 'invalid_transition');
 	// A real send attempt records send_clicked before verification fails; the audit tail check rejects.
 	reject(
 		'real send attempt with send_clicked then verification failure',

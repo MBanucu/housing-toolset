@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { HousingToolsetError } from './errors.ts';
 import {
 	boundedWorkerErrorForAudit,
+	isPinnedLegacyPreClickRecovery,
 	parseStrictContactClickProof,
 	parseWorkerErrorCommand,
 	validateWorkerLogEvidence,
@@ -784,6 +785,18 @@ export class HousingLedger {
 					});
 				}
 			} else {
+				// Rows without stored proof predate send_error metadata. The legacy
+				// fallback is pinned to the single approved pre-click record (draft id
+				// plus send_started timestamp) so another legacy row, for example one
+				// that failed after a real send attempt, can never be reopened by
+				// typing a strict-click error text.
+				if (!isPinnedLegacyPreClickRecovery(record.id, tail[0].created_at)) {
+					throw new HousingToolsetError(
+						'invalid_transition',
+						'recovery refused: legacy recovery is pinned to the one approved pre-click record (draft id and send_started timestamp)',
+						{ requestId: record.id, sendStartedAt: tail[0].created_at }
+					);
+				}
 				const parsedProof = parseStrictContactClickProof(workerError);
 				if (!parsedProof) {
 					throw validationError('worker error does not prove the contact-link click was rejected before execution', {});
