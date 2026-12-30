@@ -98,3 +98,27 @@ Useful errors and responses:
 - [ ] I am using the guarded `send` path, not Browser MCP or internal endpoints.
 - [ ] After sending I will verify in the platform thread; if not found, report `sent_unverified` and never retry.
 - [ ] No passwords, cookies, CSRF values or session tokens appear anywhere in my output or logs.
+
+## Filter-step model selection
+
+The filter step needs at least two distinct models that can actually admit a
+session. Do not hard-code which models are free or bound: occupancy changes
+over time (Nemotron and Beam may be held by agents today and freed tomorrow).
+
+- Exclude only the three hour-costing DeepSeek models: `deepseek/deepseek-v4-flash-fast`,
+  `deepseek/deepseek-v4-flash`, and the efficient preset of the latter. Every other
+  model is a candidate, including models currently held by agents.
+- Probe candidates one at a time. For each candidate, launch a Freebuff session on
+  that model and send the filter prompt (or a small preflight prompt). The
+  `purchase_in_use` event does not fire on launch alone; it fires when the first
+  prompt triggers session admission, so read the raw v2 lifecycle stream from that
+  session's own private socket for `purchase_in_use` or
+  `state: blocked_purchase_in_use`.
+- If `purchase_in_use` appears, treat the model as occupied: do not press Enter,
+  Esc out, close that session, and skip it. Never take over a held seat.
+- Collect the first two distinct models that admit without `purchase_in_use`.
+  If fewer than two admit, wait/back off and retry rather than drafting with an
+  incomplete filter.
+- The decision logic lives in `src/core/model-filter-pool.ts`
+  (`candidateModels`, `autoSelectFilterModels`); the probe itself is operational
+  and is performed by the agent following this procedure.
