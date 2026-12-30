@@ -7,8 +7,7 @@ import { readFileSync } from 'node:fs';
 import { EXIT_CODES, HousingToolsetError, exitCodeForError, isHousingToolsetError } from './core/errors.ts';
 import { HousingLedger, type RequestRecord } from './core/ledger.ts';
 import { assertTransition } from './core/state-machine.ts';
-import { runGuardedSend } from './platforms/kleinanzeigen/send.ts';
-import { createSendPortsFromConfig, loadSendConfigFromEnv } from './platforms/kleinanzeigen/send-config.ts';
+
 
 type ParsedArgs = {
 	positionals: string[];
@@ -85,9 +84,7 @@ function usage(): string {
 		'          --purpose <purpose> (--message <text> | --message-file <path>) [--actor <name>]',
 		'  approve <id> --approval-ref <ref> --approver <name> --message-sha256 <hash>',
 		'          [--listing-id <id>] [--actor <name>]',
-		'  send <id> [--agent <name>] [--approval-ref <ref>] [--actor <name>]',
-		'                                 guarded send; needs the offline test config',
-		'                                 (HOUSING_TOOLSET_SEND_CONFIG), otherwise refuses',
+		'  send <id>                      placeholder; validates the request and exits non-zero',
 		'  verify <id>                    placeholder; validates the request and exits non-zero',
 		'',
 		'Exit codes: 0 ok, 2 validation error, 3 not found, 4 state/approval conflict or pre-send check,',
@@ -270,28 +267,11 @@ async function run(argv: string[]): Promise<number> {
 				}
 				// Validates the transition without changing any state.
 				assertTransition(record.state, 'sending');
-				const config = loadSendConfigFromEnv();
-				if (!config) {
-					throw new HousingToolsetError(
-						'send_adapter_unavailable',
-						'no guarded send adapter is configured; live sending is blocked by default and the request was not changed',
-						{ id: record.id, state: record.state }
-					);
-				}
-				const ports = createSendPortsFromConfig(config);
-				const result = await runGuardedSend(db, record.id, {
-					agent: stringFlag(parsed.flags, 'agent') ?? ports.agent,
-					approvalRef: stringFlag(parsed.flags, 'approval-ref'),
-					actor: stringFlag(parsed.flags, 'actor'),
-					worker: ports.worker,
-					pages: ports.pages
-				});
-				if (wantsJson) printJson(result);
-				else {
-					process.stdout.write(`sent and verified ${result.requestId}\n`);
-					process.stdout.write(`thread: ${result.threadUrl}\n`);
-				}
-				return EXIT_CODES.ok;
+				throw new HousingToolsetError(
+					'send_adapter_unavailable',
+					'the guarded send adapter is not available in this build; live sending stays blocked and the request was not changed',
+					{ id: record.id, state: record.state }
+				);
 			}
 			case 'verify': {
 				const parsed = parse([]);

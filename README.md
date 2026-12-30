@@ -23,13 +23,13 @@ Rules kept from the findings:
 
 ## Kleinanzeigen guarded send (issue 4)
 
-`src/platforms/kleinanzeigen/send.ts` implements the guarded send path. It is offline-tested only. **Live sending is still blocked**: the CLI and MCP `send` tools refuse with `send_adapter_unavailable` unless `HOUSING_TOOLSET_SEND_CONFIG` points at an offline send config that reads saved HTML files instead of a logged-in browser session. Do not enable it for live messages until this path is reviewed, the real page read is verified, and Michael gives the go-ahead.
+`src/platforms/kleinanzeigen/send.ts` implements the guarded send path. It is offline-tested only. **Live sending stays blocked**: the CLI and MCP `send` tools always validate the request and refuse with `send_adapter_unavailable` without touching the browser worker or the ledger, regardless of environment variables. Only in-process tests inject a fake worker and saved HTML pages; no environment switch can enable a live send. Do not wire the adapter into a live deployment until the real page read is verified, this path is reviewed, and Michael gives the go-ahead.
 
 What the adapter does, in order:
 
 1. Loads the request and checks that it is `approved` with a complete approval binding, a matching `--approval-ref` when given, and a stored message text whose SHA-256 equals the approved hash. Anything else refuses before any browser command.
 2. Checks that the listing URL is an allowlisted Kleinanzeigen listing URL and that its ad id equals the draft listing id.
-3. Re-reads the listing page (saved HTML in the offline config) and stops with `pre_send_check_failed` (state `failed`, audit event) when the listing is gone, shows another ad id, is outside the city of Karlsruhe, has another poster name, has no title or has no contact form.
+3. Re-reads the listing page (saved HTML through the page port in tests) and stops with `pre_send_check_failed` (state `failed`, audit event) when the listing is gone, shows another ad id, is outside the city of Karlsruhe, has another poster name, has no title or has no contact form.
 4. Checks the login state on the re-read page. A logged-out page or login gate stops with `login_required`, records an audit event and leaves the request `approved` (no browser command).
 5. Opens the listing in the worker's one agent tab and reads the visible text. A login wall stops with `login_required`; a bot check page stops with `human_check_required`.
 6. Takes the approval lock (`approved -> sending`) through the ledger. A duplicate or concurrent `send` fails here with `invalid_transition` before the form is touched.
@@ -39,21 +39,15 @@ What the adapter does, in order:
 
 The messages-page parser (`src/platforms/kleinanzeigen/messages.ts`) reads a synthetic structure (`li.message-thread[data-conversation-id][data-thread-url]`, `span.message-thread--poster`, `span.message-thread--ad-title`, `div.message-item[data-message-id][data-direction]`). The real logged-in markup has not been observed yet and must be checked against a real page before live use.
 
-CLI:
+CLI and MCP:
 
 ```
-node src/cli.ts send <id> [--agent <name>] [--approval-ref <ref>] [--actor <name>] [--json]
+node src/cli.ts send <id> [--json]
 ```
 
-Exit codes add: `4` pre-send check or login required, `5` send adapter not configured, `6` human check required or `sent_unverified`. The MCP `send` tool accepts the same `id`, `agent`, `approvalRef` and `actor` arguments. Without `HOUSING_TOOLSET_SEND_CONFIG` it refuses after the state check and changes nothing.
+Both the CLI `send` command and the MCP `send` tool validate the request state first, then refuse with `send_adapter_unavailable` (exit code 5 in the CLI) and change nothing. Adapter exit codes used by tests and later wiring: `4` pre-send check or login required, `6` human check required or `sent_unverified`.
 
-Offline send config (tests only):
-
-```json
-{ "agent": "freebuff-26", "listingHtml": "/path/listing.html", "messagesHtml": "/path/messages.html" }
-```
-
-Set `HOUSING_TOOLSET_SEND_CONFIG` to that file. The worker still runs through the normal `HOUSING_TOOLSET_MCP_*` transport, so tests point it at the fake MCP server. Tests: `tests/kleinanzeigen/send.test.ts` (injected worker and page ports) and `tests/kleinanzeigen/send-cli.test.ts` (CLI + persistent worker + fake MCP server). No test sends a real message or opens a real browser.
+Tests: `tests/kleinanzeigen/send.test.ts` calls `runGuardedSend` with injected fake worker and page ports and synthetic HTML. `tests/kleinanzeigen/send-cli.test.ts` checks that the CLI refuses, including when an offline config file exists in the environment. No test sends a real message or opens a real browser.
 
 ## Safety rules
 
