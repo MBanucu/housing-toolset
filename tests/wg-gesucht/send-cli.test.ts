@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { HousingLedger } from '../../src/core/ledger.ts';
+import { CONTACT_LINK_SELECTOR } from '../../src/platforms/wg-gesucht/send.ts';
 
 const ROOT = join(import.meta.dirname, '..', '..');
 const CORE_CLI = join(ROOT, 'src', 'cli.ts');
@@ -198,7 +199,7 @@ test('CLI recover-pre-send returns a proven pre-click sent_unverified draft to a
 	try {
 		const ledger = new HousingLedger({ stateDir: dir });
 		const workerError =
-			`✗ step 1: click "a.wgg-btn-primary[href*='nachricht-senden']" — a.wgg-btn-primary[href*='nachricht-senden'] matched 3 elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)\n` +
+			`✗ step 5: click ${JSON.stringify(CONTACT_LINK_SELECTOR)} — ${CONTACT_LINK_SELECTOR} matched 3 elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)\n` +
 			'Page: https://www.wg-gesucht.de/wg-zimmer-in-Karlsruhe-Weststadt.14491385.html — "12 m2 – Helles WG-Zimmer in der Weststadt"';
 		let id: string;
 		try {
@@ -227,11 +228,11 @@ test('CLI recover-pre-send returns a proven pre-click sent_unverified draft to a
 				metadata: {
 					stage: 'send_batch',
 					code: 'tool_error',
-					failedCommandIndex: 3,
+					failedCommandIndex: 5,
 					failedCommandKind: 'click',
 					failureStage: 'contact_click_not_executed',
 					preSendProof: true,
-					workerStep: 1,
+					workerStep: 5,
 					workerError
 				}
 			});
@@ -249,7 +250,7 @@ test('CLI recover-pre-send returns a proven pre-click sent_unverified draft to a
 			const end = Date.parse(audit.find((event) => event.event === 'sent_unverified')!.created_at);
 			const tabId = '1233002878';
 			logLines = [
-				JSON.stringify({ at: new Date(start).toISOString(), pid: 1, event: 'operation_start', agent: 'freebuff-27', lines: 14 }),
+				JSON.stringify({ at: new Date(start).toISOString(), pid: 1, event: 'operation_start', agent: 'freebuff-27', lines: 17 }),
 				JSON.stringify({ at: new Date(start + Math.floor((end - start) / 2)).toISOString(), pid: 1, event: 'tab_owned', agent: 'freebuff-27', tabId }),
 				JSON.stringify({ at: new Date(end).toISOString(), pid: 1, event: 'tab_closed', agent: 'freebuff-27', tabId })
 			];

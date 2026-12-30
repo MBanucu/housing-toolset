@@ -10,6 +10,8 @@ import { HousingToolsetError } from './errors.ts';
 import { PINNED_SENT_UNVERIFIED_CONFIRMATION } from './pinned-sent-unverified.ts';
 import { parseThreadVerificationPayload, verifyThreadPayload } from '../platforms/wg-gesucht/messages.ts';
 import {
+	WG_CONTACT_CLICK_COMMAND_INDEX,
+	WG_PRE_CONTACT_COMMAND_KINDS,
 	boundedWorkerErrorForAudit,
 	isPinnedLegacyPreClickRecovery,
 	parseStrictContactClickProof,
@@ -746,7 +748,10 @@ export class HousingLedger {
 				}
 				const stage = sendErrorMeta.failureStage;
 				if (stage === 'contact_click_not_executed') {
-					if (sendErrorMeta.failedCommandIndex !== 3 || sendErrorMeta.failedCommandKind !== 'click') {
+					if (
+						sendErrorMeta.failedCommandIndex !== WG_CONTACT_CLICK_COMMAND_INDEX ||
+						sendErrorMeta.failedCommandKind !== 'click'
+					) {
 						throw new HousingToolsetError('invalid_transition', 'recovery refused: recorded failure is not the contact-link click', {
 							failedCommandIndex: sendErrorMeta.failedCommandIndex ?? null,
 							failedCommandKind: sendErrorMeta.failedCommandKind ?? null
@@ -756,16 +761,25 @@ export class HousingLedger {
 					if (!parsedProof) {
 						throw validationError('worker error does not prove the contact-link click was rejected before execution', {});
 					}
-					proof = { ...parsedProof, failedCommandIndex: 3, failureStage: stage };
+					proof = {
+						...parsedProof,
+						failedCommandIndex: WG_CONTACT_CLICK_COMMAND_INDEX,
+						failureStage: stage
+					};
 				} else if (stage === 'before_contact_click') {
 					const index = sendErrorMeta.failedCommandIndex;
-					if (index !== 0 && index !== 1 && index !== 2) {
+					if (
+						typeof index !== 'number' ||
+						!Number.isInteger(index) ||
+						index < 0 ||
+						index >= WG_PRE_CONTACT_COMMAND_KINDS.length
+					) {
 						throw new HousingToolsetError('invalid_transition', 'recovery refused: recorded failure is not before the contact click', {
 							failedCommandIndex: index ?? null
 						});
 					}
 					const parsedCommand = parseWorkerErrorCommand(workerError);
-					const expectedKind = index === 0 ? 'goto' : 'eval';
+					const expectedKind = WG_PRE_CONTACT_COMMAND_KINDS[index];
 					if (!parsedCommand || parsedCommand.kind !== expectedKind) {
 						throw validationError('worker error does not show the recorded pre-click failed command', {
 							expectedKind,

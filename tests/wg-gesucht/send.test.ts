@@ -21,15 +21,22 @@ import {
 import { createWorkerPort } from '../../src/platforms/wg-gesucht/live.ts';
 import {
 	CONTACT_LINK_SELECTOR,
+	CONTACT_MODAL_GUARD_MARKER,
+	CONTACT_OPEN_SELECTOR,
+	CONTACT_READY_MARKER,
 	MESSAGES_URL,
 	MESSAGE_FIELD_SELECTOR,
+	MODAL_READINESS_TIMEOUT_MS,
 	OPEN_THREAD_MARKER,
 	PRE_SEND_GUARD_MARKER,
+	PRE_SEND_READY_TIMEOUT_MARKER,
+	READINESS_TIMEOUT_MS,
 	SUBMIT_BUTTON_SELECTOR,
 	THREAD_MESSAGE_TEXT_CAP,
 	THREAD_NOT_FOUND_MARKER,
 	THREAD_RETRY_WAIT_MS,
 	THREAD_VERIFICATION_EVAL_COMMAND,
+	buildModalContactGuardCommand,
 	buildOpenThreadCommand,
 	buildPreSendGuardCommand,
 	buildReadinessCommand,
@@ -71,7 +78,7 @@ function loggedInListing(html = LISTING_FIXTURE): string {
 	// Logged in: the real page drops auth_required from all three duplicate links
 	// and shows the poster name in the visible user profile box and sticky clone.
 	out = out.replaceAll(' auth_required"', '"');
-	out = out.replace(
+	out = out.replaceAll(
 		'<p class="mb0">Private:r Nutzer:in</p>',
 		`<div class="user-name">${RECIPIENT}</div><p class="mb0">${RECIPIENT}</p>`
 	);
@@ -294,31 +301,33 @@ test('happy path: guard, send and thread verification run in exactly one worker 
 		assert.equal(commands[2], buildPreSendGuardCommand(RECIPIENT));
 		assert.ok(commands[2].includes(PRE_SEND_GUARD_MARKER));
 		assert.ok(commands[2].includes(JSON.stringify(RECIPIENT.toLowerCase())));
-		assert.equal(commands[3], `click ${JSON.stringify(CONTACT_LINK_SELECTOR)}`);
-		assert.equal(commands[4], 'wait 3000');
-		assert.equal(commands[5], `fill ${JSON.stringify(MESSAGE_FIELD_SELECTOR)} ${JSON.stringify(MESSAGE)}`);
-		assert.equal(commands[6], `click ${JSON.stringify(SUBMIT_BUTTON_SELECTOR)}`);
-		assert.equal(commands[7], 'wait 3000');
-		assert.equal(commands[8], `goto ${MESSAGES_URL}`);
-		assert.equal(commands[9], 'wait 3500');
-		assert.equal(commands[10], buildOpenThreadCommand(LISTING_TITLE));
-		assert.ok(commands[10].includes(OPEN_THREAD_MARKER));
-		assert.ok(commands[10].includes('div.panel-body[data-conversation_id]'));
-		assert.ok(commands[10].includes('.conversations_list_ad_title'));
-		assert.ok(commands[10].includes('/nachricht.html'));
-		assert.ok(commands[10].includes(THREAD_NOT_FOUND_MARKER));
+		assert.equal(commands[3], `click ${JSON.stringify(CONTACT_OPEN_SELECTOR)}`);
+		assert.equal(commands[4], buildModalContactGuardCommand(RECIPIENT));
+		assert.equal(commands[5], `click ${JSON.stringify(CONTACT_LINK_SELECTOR)}`);
+		assert.equal(commands[6], 'wait 3000');
+		assert.equal(commands[7], `fill ${JSON.stringify(MESSAGE_FIELD_SELECTOR)} ${JSON.stringify(MESSAGE)}`);
+		assert.equal(commands[8], `click ${JSON.stringify(SUBMIT_BUTTON_SELECTOR)}`);
+		assert.equal(commands[9], 'wait 3000');
+		assert.equal(commands[10], `goto ${MESSAGES_URL}`);
 		assert.equal(commands[11], 'wait 3500');
-		assert.equal(commands[12], THREAD_VERIFICATION_EVAL_COMMAND);
-		assert.ok(commands[12].includes('#conversation_id'));
-		assert.ok(commands[12].includes('.conversation_ad_card_title'));
-		assert.ok(commands[12].includes('my_message'));
-		assert.ok(commands[12].includes('.message_text'));
-		assert.ok(commands[12].includes('#message_timestamp'));
-		assert.ok(commands[12].includes(`.slice(0,${THREAD_MESSAGE_TEXT_CAP})`));
-		assert.ok(!commands[12].includes('.slice(0,6000)'));
-		// One retry read after a short wait covers a slow thread page load.
-		assert.equal(commands[13], `wait ${THREAD_RETRY_WAIT_MS}`);
+		assert.equal(commands[12], buildOpenThreadCommand(LISTING_TITLE));
+		assert.ok(commands[12].includes(OPEN_THREAD_MARKER));
+		assert.ok(commands[12].includes('div.panel-body[data-conversation_id]'));
+		assert.ok(commands[12].includes('.conversations_list_ad_title'));
+		assert.ok(commands[12].includes('/nachricht.html'));
+		assert.ok(commands[12].includes(THREAD_NOT_FOUND_MARKER));
+		assert.equal(commands[13], 'wait 3500');
 		assert.equal(commands[14], THREAD_VERIFICATION_EVAL_COMMAND);
+		assert.ok(commands[14].includes('#conversation_id'));
+		assert.ok(commands[14].includes('.conversation_ad_card_title'));
+		assert.ok(commands[14].includes('my_message'));
+		assert.ok(commands[14].includes('.message_text'));
+		assert.ok(commands[14].includes('#message_timestamp'));
+		assert.ok(commands[14].includes(`.slice(0,${THREAD_MESSAGE_TEXT_CAP})`));
+		assert.ok(!commands[14].includes('.slice(0,6000)'));
+		// One retry read after a short wait covers a slow thread page load.
+		assert.equal(commands[15], `wait ${THREAD_RETRY_WAIT_MS}`);
+		assert.equal(commands[16], THREAD_VERIFICATION_EVAL_COMMAND);
 		assert.equal(commands.filter((line) => line === THREAD_VERIFICATION_EVAL_COMMAND).length, 2);
 		assert.equal(commands.filter((line) => line === `goto ${MESSAGES_URL}`).length, 1);
 		assert.ok(!commands.some((line) => line === 'goto https://www.wg-gesucht.de/nachrichten.html' && line.includes('nachricht.html?')));
@@ -989,12 +998,14 @@ test('messages parser matches checked thread markup and exact approved text', ()
 	assert.equal(verifyThreadPayload(payload({ messages: [] }), input).reason, 'message_text_not_found');
 });
 
-test('contact selectors scope to the unique visible link and the fixture mirrors the three duplicate links', () => {
+test('contact selectors use the visible sticky button and unique modal link across narrow and desktop layouts', () => {
 	// The real listing has three matching "Nachricht senden" anchors: hidden
-	// modal, visible #utilities_rhs, hidden .contact_box_sticky. Playwright
-	// strict mode needs one target, so the click selector is scoped and the
-	// guard also requires exactly one visible match.
-	assert.equal(CONTACT_LINK_SELECTOR, "#utilities_rhs a.wgg-btn-primary[href*='nachricht-senden']");
+	// modal, desktop #utilities_rhs, hidden .contact_box_sticky. At 960 px the
+	// rhs column is hidden; the sticky button and modal link are the visible
+	// contact target. Playwright strict mode needs one target, so the click
+	// selectors are scoped and both guards require unique visible targets.
+	assert.equal(CONTACT_OPEN_SELECTOR, '#ad_detail_contact_sticky');
+	assert.equal(CONTACT_LINK_SELECTOR, "#ad_detail_contact_sticky_modal a.wgg-btn-primary[href*='nachricht-senden']");
 	const anchors = LISTING_FIXTURE.match(/<a\b[^>]*href="[^"]*nachricht-senden[^"]*"[^>]*>/g) ?? [];
 	assert.equal(anchors.length, 3);
 	assert.equal(anchors.filter((tag) => /\bauth_required\b/.test(tag)).length, 3);
@@ -1003,18 +1014,43 @@ test('contact selectors scope to the unique visible link and the fixture mirrors
 	const stickyStart = LISTING_FIXTURE.indexOf('class="hidden-xs hidden-sm display-none noprint contact_box_sticky"');
 	assert.ok(rhsStart > 0 && modalStart > rhsStart && stickyStart > modalStart);
 	const countHrefs = (chunk: string) => (chunk.match(/href="[^"]*nachricht-senden/g) ?? []).length;
-	assert.equal(countHrefs(LISTING_FIXTURE.slice(rhsStart, modalStart)), 1, 'one visible #utilities_rhs link');
-	assert.equal(countHrefs(LISTING_FIXTURE.slice(modalStart, stickyStart)), 1, 'one hidden modal link');
+	assert.equal(countHrefs(LISTING_FIXTURE.slice(rhsStart, modalStart)), 1, 'one desktop #utilities_rhs link');
+	assert.equal(countHrefs(LISTING_FIXTURE.slice(modalStart, stickyStart)), 1, 'one modal link');
 	assert.equal(countHrefs(LISTING_FIXTURE.slice(stickyStart)), 1, 'one hidden sticky link');
 	assert.match(LISTING_FIXTURE, /<div class="hidden-xs hidden-sm display-none noprint contact_box_sticky">/);
+	assert.match(LISTING_FIXTURE, /<button id="ad_detail_contact_sticky"[^>]*data-target="#ad_detail_contact_sticky_modal"/);
+	assert.match(LISTING_FIXTURE, /<div class="bottom_contact_box hidden-md hidden-lg noprint">/);
 	assert.match(LISTING_FIXTURE, /<p class="mb0">Private:r Nutzer:in<\/p>/);
 	const guard = buildPreSendGuardCommand(RECIPIENT);
 	assert.ok(guard.includes('querySelectorAll'));
 	assert.ok(guard.includes('.length!==1'));
 	assert.ok(guard.includes('visible('));
-	assert.ok(guard.includes('#utilities_rhs'));
+	assert.ok(guard.includes(CONTACT_OPEN_SELECTOR));
+	assert.ok(guard.includes(CONTACT_LINK_SELECTOR));
+	assert.ok(!guard.includes('#utilities_rhs'));
 	assert.ok(guard.includes('.rhs_contact_information .user_profile_info p.mb0'));
+	assert.ok(guard.includes('.bottom_contact_box .user_profile_info p.mb0'));
 	assert.ok(guard.includes(PRE_SEND_GUARD_MARKER));
+	const readiness = buildReadinessCommand();
+	assert.ok(readiness.includes(CONTACT_READY_MARKER));
+	assert.ok(readiness.includes(PRE_SEND_READY_TIMEOUT_MARKER));
+	assert.ok(readiness.includes(CONTACT_OPEN_SELECTOR));
+	assert.ok(readiness.includes(CONTACT_LINK_SELECTOR));
+	assert.ok(!readiness.includes('#utilities_rhs'));
+	assert.ok(readiness.includes('MutationObserver'));
+	assert.ok(readiness.includes('"load"'));
+	assert.ok(readiness.includes('readystatechange'));
+	assert.ok(readiness.includes(`timeoutMs=${READINESS_TIMEOUT_MS}`));
+	assert.ok(readiness.startsWith('eval '));
+	assert.ok(!readiness.split('\n').some((line) => line.startsWith('wait ')));
+	const modalGuard = buildModalContactGuardCommand(RECIPIENT);
+	assert.ok(modalGuard.includes(CONTACT_MODAL_GUARD_MARKER));
+	assert.ok(modalGuard.includes(CONTACT_LINK_SELECTOR));
+	assert.ok(modalGuard.includes('.bottom_contact_box .user_profile_info p.mb0'));
+	assert.ok(modalGuard.includes('MutationObserver'));
+	assert.ok(modalGuard.includes(PRE_SEND_GUARD_MARKER));
+	assert.ok(modalGuard.includes(PRE_SEND_READY_TIMEOUT_MARKER));
+	assert.ok(modalGuard.includes(`timeoutMs=${MODAL_READINESS_TIMEOUT_MS}`));
 	assert.match(LISTING_FIXTURE, /class="[^"]*\bwgg-btn-primary\b[^"]*"[^>]*href="https:\/\/www\.wg-gesucht\.de\/nachricht-senden\/wg-zimmer-in-Karlsruhe-Weststadt\.14491385\.html"/);
 	assert.equal(MESSAGE_FIELD_SELECTOR, '#message_input');
 	assert.equal(SUBMIT_BUTTON_SELECTOR, '#messenger_form button[type=submit]');
@@ -1038,6 +1074,8 @@ test('contact selectors scope to the unique visible link and the fixture mirrors
 		`goto ${LISTING_URL}`,
 		buildReadinessCommand(),
 		buildPreSendGuardCommand(RECIPIENT),
+		`click ${JSON.stringify(CONTACT_OPEN_SELECTOR)}`,
+		buildModalContactGuardCommand(RECIPIENT),
 		`click ${JSON.stringify(CONTACT_LINK_SELECTOR)}`,
 		'wait 3000',
 		`fill ${JSON.stringify(MESSAGE_FIELD_SELECTOR)} ${JSON.stringify(MESSAGE)}`,
@@ -1233,15 +1271,22 @@ test('fake daemon logged-out batch stops at the pre-click guard: one tab, login_
 	}
 });
 
-test('fake daemon zero or multiple visible contact links stop at the pre-click guard before any click, fill or submit', async () => {
-	for (const mode of ['none', 'multiple'] as const) {
+test('fake daemon zero or multiple visible contact targets stop at the pre-click guard before any click, fill or submit', async () => {
+	const cases = [
+		{ name: 'modal-link-none', env: { FAKE_MCP_WG_CONTACT_LINK_MODE: 'none' } },
+		{ name: 'modal-link-multiple', env: { FAKE_MCP_WG_CONTACT_LINK_MODE: 'multiple' } },
+		{ name: 'sticky-open-none', env: { FAKE_MCP_WG_CONTACT_OPEN_MODE: 'none' } },
+		{ name: 'sticky-open-multiple', env: { FAKE_MCP_WG_CONTACT_OPEN_MODE: 'multiple' } }
+	];
+	for (const testCase of cases) {
+		const mode = testCase.name;
 		const sandbox = makeSandbox();
 		let proc: Awaited<ReturnType<typeof startWorker>> | null = null;
 		const dir = mkdtempSync(join(tmpdir(), 'housing-wg-send-daemon-'));
 		const ledger = new HousingLedger({ stateDir: join(dir, 'state') });
 		try {
 			proc = await startWorker(sandbox, {
-				FAKE_MCP_WG_CONTACT_LINK_MODE: mode,
+				...testCase.env,
 				FAKE_MCP_FAST_WAITS: '1'
 			});
 			const prepared = ledger.prepare(
@@ -1278,6 +1323,9 @@ test('fake daemon zero or multiple visible contact links stop at the pre-click g
 			const events = readLog(sandbox).map((entry) => entry.event);
 			assert.equal(events.filter((event) => event === 'tab_open').length, 1, mode);
 			assert.equal(events.filter((event) => event === 'tab_close').length, 1, mode);
+			assert.ok(events.includes('readiness_check'), `${mode}: readiness ran before the guard`);
+			assert.ok(events.includes('guard_check'), `${mode}: guard ran before any click`);
+			assert.ok(!events.includes('contact_modal_open'), `${mode}: no contact-open click`);
 			assert.ok(!events.includes('form_open'), `${mode}: no contact click`);
 			assert.ok(!events.includes('form_fill'), `${mode}: no fill`);
 			assert.ok(!events.includes('form_submit_click'), `${mode}: no submit`);
@@ -1292,6 +1340,126 @@ test('fake daemon zero or multiple visible contact links stop at the pre-click g
 	}
 });
 
+test('fake daemon at 960 px narrow viewport uses the visible sticky contact button and modal link', async () => {
+	const sandbox = makeSandbox();
+	let proc: Awaited<ReturnType<typeof startWorker>> | null = null;
+	const dir = mkdtempSync(join(tmpdir(), 'housing-wg-send-daemon-'));
+	const ledger = new HousingLedger({ stateDir: join(dir, 'state') });
+	try {
+		const payloadFile = join(dir, 'thread-verification-payload.json');
+		writeFileSync(payloadFile, JSON.stringify(threadPayload()), 'utf8');
+		proc = await startWorker(sandbox, {
+			FAKE_MCP_EVAL_RESULT: payloadFile,
+			FAKE_MCP_FAST_WAITS: '1',
+			FAKE_MCP_WG_VIEWPORT: 'narrow'
+		});
+		const prepared = ledger.prepare(
+			{
+				platform: 'wg-gesucht',
+				listingUrl: LISTING_URL,
+				listingId: LISTING_ID,
+				recipientName: RECIPIENT,
+				purpose: 'mietangebot',
+				messageText: MESSAGE
+			},
+			{ actor: 'freebuff-27' }
+		);
+		const approved = ledger.approve(
+			prepared.request.id,
+			{ approvalRef: 'room-messages-3408-3434', approver: 'michael', messageSha256: prepared.request.message_sha256 },
+			{ actor: 'michael' }
+		);
+		const result = await runGuardedSend(ledger, approved.id, {
+			agent: 'freebuff-27',
+			worker: createWorkerPort({ home: sandbox.home }),
+			pages: makePages({ status: 200, html: LISTING_FIXTURE }),
+			listingCheck: 'public'
+		});
+		assert.equal(result.status, 'verified');
+		assert.equal(ledger.get(approved.id)!.state, 'verified');
+		const fake = readFakeState(sandbox);
+		assert.equal(fake.sentMessages.length, 1);
+		assert.equal(fake.tabs.length, 0);
+		assert.equal(fake.maxOpenTabs, 1);
+		const events = readLog(sandbox).map((entry) => entry.event);
+		assert.equal(events.filter((event) => event === 'readiness_check').length, 1);
+		assert.equal(events.filter((event) => event === 'guard_check').length, 2);
+		assert.equal(events.filter((event) => event === 'contact_modal_open').length, 1);
+		assert.equal(events.filter((event) => event === 'form_open').length, 1);
+		assert.equal(events.filter((event) => event === 'form_submit_click').length, 1);
+		assert.ok(events.indexOf('readiness_check') < events.indexOf('guard_check'));
+		assert.ok(events.indexOf('guard_check') < events.indexOf('contact_modal_open'));
+		assert.ok(events.indexOf('contact_modal_open') < events.indexOf('form_open'));
+		assert.ok(events.indexOf('form_open') < events.indexOf('form_submit_click'));
+	} finally {
+		await stopWorkerProc(proc);
+		ledger.close();
+		rmSync(dir, { recursive: true, force: true });
+		cleanupSandbox(sandbox);
+	}
+});
+
+test('fake daemon readiness timeout is a safe pre-click release back to approved, not sent_unverified', async () => {
+	const sandbox = makeSandbox();
+	let proc: Awaited<ReturnType<typeof startWorker>> | null = null;
+	const dir = mkdtempSync(join(tmpdir(), 'housing-wg-send-daemon-'));
+	const ledger = new HousingLedger({ stateDir: join(dir, 'state') });
+	try {
+		proc = await startWorker(sandbox, {
+			FAKE_MCP_WG_READY_MODE: 'timeout',
+			FAKE_MCP_FAST_WAITS: '1'
+		});
+		const prepared = ledger.prepare(
+			{
+				platform: 'wg-gesucht',
+				listingUrl: LISTING_URL,
+				listingId: LISTING_ID,
+				recipientName: RECIPIENT,
+				purpose: 'mietangebot',
+				messageText: MESSAGE
+			},
+			{ actor: 'freebuff-27' }
+		);
+		const approved = ledger.approve(
+			prepared.request.id,
+			{ approvalRef: 'room-messages-3408-3434', approver: 'michael', messageSha256: prepared.request.message_sha256 },
+			{ actor: 'michael' }
+		);
+		const error = await expectError(
+			() =>
+				runGuardedSend(ledger, approved.id, {
+					agent: 'freebuff-27',
+					worker: createWorkerPort({ home: sandbox.home }),
+					pages: makePages({ status: 200, html: LISTING_FIXTURE }),
+					listingCheck: 'public'
+				}),
+			'login_required'
+		);
+		assert.equal(error.details.state, 'approved');
+		assert.equal(ledger.get(approved.id)!.state, 'approved');
+		const fake = readFakeState(sandbox);
+		assert.equal(fake.sentMessages.length, 0);
+		assert.equal(fake.tabs.length, 0);
+		assert.equal(fake.maxOpenTabs, 1);
+		const events = readLog(sandbox).map((entry) => entry.event);
+		assert.equal(events.filter((event) => event === 'tab_open').length, 1);
+		assert.equal(events.filter((event) => event === 'tab_close').length, 1);
+		assert.ok(!events.includes('readiness_check'));
+		assert.ok(!events.includes('guard_check'));
+		assert.ok(!events.includes('contact_modal_open'));
+		assert.ok(!events.includes('form_open'));
+		assert.ok(!events.includes('form_fill'));
+		assert.ok(!events.includes('form_submit_click'));
+		const audit = ledger.auditEvents(approved.id).map((event) => event.event);
+		assert.deepEqual(audit, ['prepared', 'approved', 'send_started', 'login_required']);
+	} finally {
+		await stopWorkerProc(proc);
+		ledger.close();
+		rmSync(dir, { recursive: true, force: true });
+		cleanupSandbox(sandbox);
+	}
+});
+
 test('classifySendBatchFailure records pre-click contact-link ambiguity separately from post-click failures', () => {
 	const commands = buildSendCommands(LISTING_URL, MESSAGE, RECIPIENT, LISTING_TITLE);
 	const strict = classifySendBatchFailure(
@@ -1299,36 +1467,38 @@ test('classifySendBatchFailure records pre-click contact-link ambiguity separate
 			ok: false,
 			code: 'tool_error',
 			message:
-				`✗ step 1: click ${JSON.stringify(CONTACT_LINK_SELECTOR)} — ${CONTACT_LINK_SELECTOR} matched 3 elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)\n` +
+				`✗ step 5: click ${JSON.stringify(CONTACT_LINK_SELECTOR)} — ${CONTACT_LINK_SELECTOR} matched 3 elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)\n` +
 				`Page: ${LISTING_URL} — "12 m2 – Helles WG-Zimmer in der Weststadt"`
 		},
 		commands,
 		MESSAGE
 	);
-	assert.equal(strict.failedCommandIndex, 3);
+	assert.equal(strict.failedCommandIndex, 5);
 	assert.equal(strict.failedCommandKind, 'click');
 	assert.equal(strict.failureStage, 'contact_click_not_executed');
 	assert.equal(strict.preSendProof, true);
 	assert.match(strict.workerError, /matched 3 elements/);
 
-	// A guard eval failure is before the contact click too.
-	const guard = classifySendBatchFailure(
-		{ ok: false, code: 'tool_error', message: `✗ step 0: ${commands[2]} — ReferenceError: document is not defined` },
-		commands,
-		MESSAGE
-	);
-	assert.equal(guard.failedCommandIndex, 2);
-	assert.equal(guard.failedCommandKind, 'eval');
-	assert.equal(guard.failureStage, 'before_contact_click');
-	assert.equal(guard.preSendProof, true);
+	// A readiness or guard eval failure before the contact click is pre-send proof too.
+	for (const index of [1, 2]) {
+		const pre = classifySendBatchFailure(
+			{ ok: false, code: 'tool_error', message: `✗ step ${index}: ${commands[index]} — ReferenceError: document is not defined` },
+			commands,
+			MESSAGE
+		);
+		assert.equal(pre.failedCommandIndex, index);
+		assert.equal(pre.failedCommandKind, 'eval');
+		assert.equal(pre.failureStage, 'before_contact_click');
+		assert.equal(pre.preSendProof, true);
+	}
 
 	// A failure after the submit click (for example the open-thread eval) is never pre-send proof.
 	const post = classifySendBatchFailure(
-		{ ok: false, code: 'tool_error', message: `✗ step 8: ${commands[10]} — Error: POST_SEND_THREAD_NOT_FOUND` },
+		{ ok: false, code: 'tool_error', message: `✗ step 12: ${commands[12]} — Error: POST_SEND_THREAD_NOT_FOUND` },
 		commands,
 		MESSAGE
 	);
-	assert.equal(post.failedCommandIndex, 10);
+	assert.equal(post.failedCommandIndex, 12);
 	assert.equal(post.failureStage, 'after_contact_click');
 	assert.equal(post.preSendProof, false);
 

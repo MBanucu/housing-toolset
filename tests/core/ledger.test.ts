@@ -547,6 +547,9 @@ const WG_APPROVAL = { ...APPROVAL, approvalRef: 'room-messages-3408-3434' };
 const STRICT_CONTACT_ERROR =
 	'✗ step 1: click "a.wgg-btn-primary[href*=\'nachricht-senden\']" — a.wgg-btn-primary[href*=\'nachricht-senden\'] matched 3 elements. Use a ref from `snapshot -i`, add { exact: true }, or pick one with .first() or .nth(i)\n' +
 	'Page: https://www.wg-gesucht.de/wg-zimmer-in-Karlsruhe-Weststadt.14491385.html — "12 m2 – Helles WG-Zimmer in der Weststadt"';
+const CURRENT_STRICT_CONTACT_ERROR =
+	`✗ step 5: click ${JSON.stringify(CONTACT_LINK_SELECTOR)} — ${CONTACT_LINK_SELECTOR} matched 3 elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)\n` +
+	'Page: https://www.wg-gesucht.de/wg-zimmer-in-Karlsruhe-Weststadt.14491385.html — "12 m2 – Helles WG-Zimmer in der Weststadt"';
 const POST_CLICK_ERROR =
 	'✗ step 9: eval (()=>{/* WGG_OPEN_THREAD */ … — Error: POST_SEND_THREAD_NOT_FOUND\n' +
 	'Page: https://www.wg-gesucht.de/nachrichten.html';
@@ -573,12 +576,12 @@ function seedUnverifiedForRecovery(ledger: HousingLedger, options: RecoverySeed 
 		: options.failureMeta ?? {
 				stage: 'send_batch',
 				code: 'tool_error',
-				failedCommandIndex: 3,
+				failedCommandIndex: 5,
 				failedCommandKind: 'click',
 				failureStage: 'contact_click_not_executed',
 				preSendProof: true,
-				workerStep: 1,
-				workerError: STRICT_CONTACT_ERROR
+				workerStep: 5,
+				workerError: CURRENT_STRICT_CONTACT_ERROR
 			};
 	if (!options.skipSendError) {
 		ledger.recordEvent(id, {
@@ -601,7 +604,7 @@ function workerLogLinesFor(ledger: HousingLedger, id: string, options: { agent?:
 	const agent = options.agent ?? 'freebuff-27';
 	const tabId = '1233002878';
 	return [
-		JSON.stringify({ at: new Date(start).toISOString(), pid: 1, event: 'operation_start', agent, lines: 14 }),
+		JSON.stringify({ at: new Date(start).toISOString(), pid: 1, event: 'operation_start', agent, lines: 17 }),
 		JSON.stringify({ at: new Date(start + Math.floor((end - start) / 2)).toISOString(), pid: 1, event: 'tab_owned', agent, tabId }),
 		JSON.stringify({ at: new Date(end).toISOString(), pid: 1, event: 'tab_closed', agent, tabId })
 	];
@@ -612,7 +615,7 @@ test('recoverPreSendFailure returns a stored-proof pre-click sent_unverified dra
 		const id = seedUnverifiedForRecovery(ledger, { legacy: false });
 		const logLines = workerLogLinesFor(ledger, id);
 		const recovered = ledger.recoverPreSendFailure(id, {
-			workerError: STRICT_CONTACT_ERROR,
+			workerError: CURRENT_STRICT_CONTACT_ERROR,
 			workerLogLines: logLines,
 			reason: 'narrow recovery approved in #3505/#3507: contact-link click was rejected before any click',
 			actor: 'freebuff-27',
@@ -639,7 +642,7 @@ test('recoverPreSendFailure returns a stored-proof pre-click sent_unverified dra
 		assert.match(metadata.workerError, /matched 3 elements/);
 		assert.equal(metadata.workerLogEvidence.tabId, '1233002878');
 		assert.equal(metadata.workerLogEvidence.agent, 'freebuff-27');
-		assert.equal(metadata.workerLogEvidence.commandCount, 14);
+		assert.equal(metadata.workerLogEvidence.commandCount, 17);
 		assert.equal(metadata.auditEvidence.sentAt, null);
 		assert.equal(metadata.auditEvidence.verifiedAt, null);
 		assert.equal(metadata.auditEvidence.conversationId, null);
@@ -753,11 +756,11 @@ test('pinned legacy fallback recovers only the single Weststadt record with its 
 test('recoverPreSendFailure accepts metadata generated from the current buildSendCommands and classifySendBatchFailure', () => {
 	withLedger((ledger) => {
 		const commands = buildSendCommands(WG_DRAFT.listingUrl, MESSAGE, WG_DRAFT.recipientName, '12 m2 – Helles WG-Zimmer in der Weststadt');
-		const clickCommand = commands[3];
-		const workerError = `✗ step 3: ${clickCommand} — ${CONTACT_LINK_SELECTOR} matched 3 elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)\nPage: ${WG_DRAFT.listingUrl} — "12 m2 – Helles WG-Zimmer in der Weststadt"`;
+		const clickCommand = commands[5];
+		const workerError = `✗ step 5: ${clickCommand} — ${CONTACT_LINK_SELECTOR} matched 3 elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)\nPage: ${WG_DRAFT.listingUrl} — "12 m2 – Helles WG-Zimmer in der Weststadt"`;
 		const failure = classifySendBatchFailure({ ok: false, code: 'tool_error', message: workerError }, commands, MESSAGE);
 		assert.equal(failure.preSendProof, true);
-		assert.equal(failure.failedCommandIndex, 3);
+		assert.equal(failure.failedCommandIndex, 5);
 		assert.equal(failure.failureStage, 'contact_click_not_executed');
 
 		const id = seedUnverifiedForRecovery(ledger, {
@@ -768,7 +771,7 @@ test('recoverPreSendFailure accepts metadata generated from the current buildSen
 				failedCommandKind: failure.failedCommandKind,
 				failureStage: failure.failureStage,
 				preSendProof: failure.preSendProof,
-				workerStep: 3,
+				workerStep: 5,
 				workerError
 			}
 		});
@@ -781,6 +784,39 @@ test('recoverPreSendFailure accepts metadata generated from the current buildSen
 			recoveryRef: 'room-messages-3505-3507'
 		});
 		assert.equal(recovered.state, 'approved');
+
+		// Readiness eval at index 1 and the guard eval at index 2 are both before
+		// the contact-link click and must be recoverable with the current kinds.
+		for (const index of [1, 2]) {
+			withLedger((preLedger) => {
+				const preError = `✗ step ${index}: ${commands[index]} — ReferenceError: document is not defined\nPage: ${WG_DRAFT.listingUrl} — "12 m2 – Helles WG-Zimmer in der Weststadt"`;
+				const preFailure = classifySendBatchFailure({ ok: false, code: 'tool_error', message: preError }, commands, MESSAGE);
+				assert.equal(preFailure.failedCommandIndex, index);
+				assert.equal(preFailure.failedCommandKind, 'eval');
+				assert.equal(preFailure.failureStage, 'before_contact_click');
+				assert.equal(preFailure.preSendProof, true);
+				const preId = seedUnverifiedForRecovery(preLedger, {
+					failureMeta: {
+						stage: 'send_batch',
+						code: 'tool_error',
+						failedCommandIndex: preFailure.failedCommandIndex,
+						failedCommandKind: preFailure.failedCommandKind,
+						failureStage: preFailure.failureStage,
+						preSendProof: preFailure.preSendProof,
+						workerStep: index,
+						workerError: preError
+					}
+				});
+				const preRecovered = preLedger.recoverPreSendFailure(preId, {
+					workerError: preError,
+					workerLogLines: workerLogLinesFor(preLedger, preId),
+					reason: `alignment test for pre-click eval index ${index}`,
+					actor: 'freebuff-27',
+					recoveryRef: 'room-messages-3505-3507'
+				});
+				assert.equal(preRecovered.state, 'approved');
+			});
+		}
 	});
 });
 
@@ -865,7 +901,7 @@ test('recoverPreSendFailure rejects post-click failures, unknown failures and ev
 			const error = expectCode(
 				() =>
 					ledger.recoverPreSendFailure(id, {
-						workerError: input.workerError ?? STRICT_CONTACT_ERROR,
+						workerError: input.workerError ?? CURRENT_STRICT_CONTACT_ERROR,
 						workerLogLines: input.logLines ? input.logLines(baseLog) : baseLog,
 						reason: `attempt: ${name}`,
 						actor: 'freebuff-27'
@@ -922,7 +958,7 @@ test('recoverPreSendFailure rejects post-click failures, unknown failures and ev
 	);
 
 	// Stored proof with a different worker error is rejected.
-	reject('stored worker error mismatch', {}, { workerError: STRICT_CONTACT_ERROR.replace('matched 3 elements', 'matched 2 elements') }, 'validation_error');
+	reject('stored worker error mismatch', {}, { workerError: CURRENT_STRICT_CONTACT_ERROR.replace('matched 3 elements', 'matched 2 elements') }, 'validation_error');
 
 	// Worker log evidence must show one operation, one owned tab, opened and closed in the window.
 	reject('log missing operation_start', {}, { logLines: (lines) => lines.filter((line) => !line.includes('operation_start')) }, 'validation_error');
