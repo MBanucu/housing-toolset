@@ -8,8 +8,8 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "test": "node --test tests/browser/*.test.ts",
-    "verify": "node --test tests/browser/*.test.ts",
+    "test": "node --test",
+    "verify": "node --test",
     "browser": "node src/browser/cli.ts"
   }
 }
