@@ -26,7 +26,9 @@ import {
 	OPEN_THREAD_MARKER,
 	PRE_SEND_GUARD_MARKER,
 	SUBMIT_BUTTON_SELECTOR,
+	THREAD_MESSAGE_TEXT_CAP,
 	THREAD_NOT_FOUND_MARKER,
+	THREAD_RETRY_WAIT_MS,
 	THREAD_VERIFICATION_EVAL_COMMAND,
 	buildOpenThreadCommand,
 	buildPreSendGuardCommand,
@@ -308,6 +310,12 @@ test('happy path: guard, send and thread verification run in exactly one worker 
 		assert.ok(commands[11].includes('my_message'));
 		assert.ok(commands[11].includes('.message_text'));
 		assert.ok(commands[11].includes('#message_timestamp'));
+		assert.ok(commands[11].includes(`.slice(0,${THREAD_MESSAGE_TEXT_CAP})`));
+		assert.ok(!commands[11].includes('.slice(0,6000)'));
+		// One retry read after a short wait covers a slow thread page load.
+		assert.equal(commands[12], `wait ${THREAD_RETRY_WAIT_MS}`);
+		assert.equal(commands[13], THREAD_VERIFICATION_EVAL_COMMAND);
+		assert.equal(commands.filter((line) => line === THREAD_VERIFICATION_EVAL_COMMAND).length, 2);
 		assert.equal(commands.filter((line) => line === `goto ${MESSAGES_URL}`).length, 1);
 		assert.ok(!commands.some((line) => line === 'goto https://www.wg-gesucht.de/nachrichten.html' && line.includes('nachricht.html?')));
 		assert.ok(!commands.some((line) => line.startsWith('type ')));
@@ -321,6 +329,44 @@ test('happy path: guard, send and thread verification run in exactly one worker 
 	} finally {
 		h.cleanup();
 	}
+});
+
+test('bounded payload cap keeps the worst case inside the 10,000-character eval limit', () => {
+	assert.equal(THREAD_MESSAGE_TEXT_CAP, 4000);
+	assert.equal(THREAD_RETRY_WAIT_MS, 2500);
+	assert.ok(THREAD_VERIFICATION_EVAL_COMMAND.includes(`.slice(0,${THREAD_MESSAGE_TEXT_CAP})`));
+
+	// Worst case the eval can return: two own messages at the 4000-character cap,
+	// a 300-character title, a 500-character ad card text, 30-character message
+	// ids and 60-character timestamps. compactJson(JSON.stringify) must fit the
+	// daemon's 10,000-character cap or the payload truncates after the send.
+	const longText = (char: string) => char.repeat(THREAD_MESSAGE_TEXT_CAP);
+	const worstCase = threadPayload({
+		conversationId: '9'.repeat(20),
+		title: 'T'.repeat(300),
+		adCardText: 'A'.repeat(500),
+		messages: [
+			{ id: '1'.repeat(20), text: longText('x'), timestamp: `30.12.2026 ${'D'.repeat(49)}` },
+			{ id: '2'.repeat(20), text: longText('y'), timestamp: `30.12.2026 ${'D'.repeat(49)}` }
+		]
+	});
+	const compact = JSON.stringify(worstCase);
+	assert.ok(compact.length <= 10_000, `worst-case payload is ${compact.length} characters`);
+	// Still room for newline/tab/quote escaping in a normal message.
+	assert.ok(compact.length < 9400, `worst-case payload has too little headroom: ${compact.length}`);
+
+	// The worst-case payload still decodes and verifies against the approved text.
+	const decoded = parseThreadVerificationPayload(compact);
+	assert.ok(decoded);
+	assert.equal(decoded.messages.length, 2);
+	assert.equal(decoded.messages[1].text.length, THREAD_MESSAGE_TEXT_CAP);
+	const verified = verifyThreadPayload(decoded, {
+		recipientName: 'A',
+		listingTitle: 'T'.repeat(300),
+		messageText: longText('y')
+	});
+	assert.equal(verified.found, true);
+	assert.equal(verified.conversationId, '9'.repeat(20));
 });
 
 test('thread payload decoding accepts compact JSON, trace-prefixed JSON and JSON-encoded strings, and rejects truncation', async () => {
@@ -960,6 +1006,8 @@ test('contact selectors and send commands match the checked WG-Gesucht markup', 
 		'wait 3500',
 		buildOpenThreadCommand(LISTING_TITLE),
 		'wait 3500',
+		THREAD_VERIFICATION_EVAL_COMMAND,
+		'wait 2500',
 		THREAD_VERIFICATION_EVAL_COMMAND
 	]);
 	assert.ok(buildPreSendGuardCommand(RECIPIENT).includes('.contact_box_sticky'));

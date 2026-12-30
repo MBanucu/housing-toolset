@@ -73,6 +73,13 @@ export const CONTACT_WAIT_MS = 3000;
 export const SEND_WAIT_MS = 3000;
 export const LIST_WAIT_MS = 3500;
 export const THREAD_WAIT_MS = 3500;
+// One extra short wait and read: if the thread page is still loading, the
+// first read sees the list page and the second read after this wait gets the
+// thread payload instead of ending terminal sent_unverified.
+export const THREAD_RETRY_WAIT_MS = 2500;
+// Per-message text cap keeps the bounded payload (two messages, ad card title
+// and text) inside the daemon's 10,000-character eval cap.
+export const THREAD_MESSAGE_TEXT_CAP = 4000;
 
 export function buildPreSendGuardCommand(recipientName: string): string {
 	const wanted = normalizeName(recipientName);
@@ -86,14 +93,16 @@ export function buildOpenThreadCommand(listingTitle: string): string {
 
 // Bounded verification payload from the open thread page in the same tab: the
 // hidden conversation id, the ad card title and text (recipient), and the last
-// two own (`my_message`) text messages with their text (capped at 6000
+// two own (`my_message`) text messages with their text (capped at 4000
 // characters) and the timestamp of their message group. One
 // `.last_message_selector` group can hold several message divs (for example a
 // message with attachments), so the eval walks every own message div in each
-// group that carries `.message_text`. JSON-encoded by the daemon's compactJson;
-// no tokens, cookies or account identifiers are read.
+// group that carries `.message_text`. The 4000-character cap keeps two
+// messages plus the 300-character title and 500-character ad card text inside
+// the daemon's 10,000-character eval cap. JSON-encoded by the daemon's
+// compactJson; no tokens, cookies or account identifiers are read.
 export const THREAD_VERIFICATION_EVAL_COMMAND =
-	String.raw`eval (()=>{const norm=(v)=>String(v||'').replace(/\u00a0/g,' ').replace(/\r\n/g,'\n').split('\n').map((l)=>l.replace(/[ \t]+$/g,'')).join('\n').trim();const space=(v)=>String(v||'').replace(/\s+/g,' ').trim();const conv=document.querySelector('input#conversation_id');const card=document.querySelector('.conversation_ad_card');const titleEl=card?card.querySelector('.conversation_ad_card_title'):null;const adCardText=card?space(card.innerText||card.textContent||'').slice(0,500):'';const title=titleEl?space(titleEl.innerText||titleEl.textContent||'').slice(0,300):'';const messages=[];for(const block of Array.from(document.querySelectorAll('#messages_container .last_message_selector'))){const tsEl=block.querySelector('#message_timestamp');const timestamp=space(tsEl?tsEl.innerText||tsEl.textContent||'').slice(0,60);for(const el of Array.from(block.querySelectorAll('div[id^="last_message_id_"]'))){if(!el.classList.contains('message')||!el.classList.contains('my_message'))continue;const textEl=el.querySelector('.message_text');if(!textEl)continue;const id=(el.id||'').replace(/^last_message_id_/,'').slice(0,30);messages.push({id,text:norm(textEl.innerText||textEl.textContent||'').slice(0,6000),timestamp})}}return {conversationId:conv?String(conv.value||'').trim().slice(0,30):'',title,adCardText,messages:messages.slice(-2)}})()`;
+	String.raw`eval (()=>{const norm=(v)=>String(v||'').replace(/\u00a0/g,' ').replace(/\r\n/g,'\n').split('\n').map((l)=>l.replace(/[ \t]+$/g,'')).join('\n').trim();const space=(v)=>String(v||'').replace(/\s+/g,' ').trim();const conv=document.querySelector('input#conversation_id');const card=document.querySelector('.conversation_ad_card');const titleEl=card?card.querySelector('.conversation_ad_card_title'):null;const adCardText=card?space(card.innerText||card.textContent||'').slice(0,500):'';const title=titleEl?space(titleEl.innerText||titleEl.textContent||'').slice(0,300):'';const messages=[];for(const block of Array.from(document.querySelectorAll('#messages_container .last_message_selector'))){const tsEl=block.querySelector('#message_timestamp');const timestamp=space(tsEl?tsEl.innerText||tsEl.textContent||'').slice(0,60);for(const el of Array.from(block.querySelectorAll('div[id^="last_message_id_"]'))){if(!el.classList.contains('message')||!el.classList.contains('my_message'))continue;const textEl=el.querySelector('.message_text');if(!textEl)continue;const id=(el.id||'').replace(/^last_message_id_/,'').slice(0,30);messages.push({id,text:norm(textEl.innerText||textEl.textContent||'').slice(0,4000),timestamp})}}return {conversationId:conv?String(conv.value||'').trim().slice(0,30):'',title,adCardText,messages:messages.slice(-2)}})()`;
 
 // The worker stops the batch, keeps the single tab open and returns
 // human_check_required when one of these URL patterns is reached.
@@ -190,6 +199,8 @@ export function buildSendCommands(
 		`wait ${LIST_WAIT_MS}`,
 		buildOpenThreadCommand(listingTitle),
 		`wait ${THREAD_WAIT_MS}`,
+		THREAD_VERIFICATION_EVAL_COMMAND,
+		`wait ${THREAD_RETRY_WAIT_MS}`,
 		THREAD_VERIFICATION_EVAL_COMMAND
 	];
 }
