@@ -969,6 +969,20 @@ test('messages parser matches checked thread markup and exact approved text', ()
 		verifyThreadPayload(payload({ messages: [{ timestamp: '' }] }), input).reason,
 		'message_timestamp_missing'
 	);
+	for (const timestamp of ['vor 4 Minuten', 'vor 1 Stunde', 'vor 2 Tagen', 'gestern', 'gerade eben', '30.12.2026, 11:40']) {
+		assert.equal(
+			verifyThreadPayload(payload({ messages: [{ timestamp }] }), input).found,
+			true,
+			`expected valid timestamp: ${timestamp}`
+		);
+	}
+	for (const timestamp of ['irgendwann', 'vor bald', 'vor 4 Minuten mal', '123']) {
+		assert.equal(
+			verifyThreadPayload(payload({ messages: [{ timestamp }] }), input).reason,
+			'message_timestamp_missing',
+			`expected invalid timestamp: ${timestamp}`
+		);
+	}
 	assert.equal(verifyThreadPayload(payload({ conversationId: '' }), input).reason, 'conversation_id_missing');
 	assert.equal(verifyThreadPayload(payload({ messages: [] }), input).reason, 'message_text_not_found');
 });

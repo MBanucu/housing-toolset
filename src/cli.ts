@@ -103,6 +103,9 @@ function usage(): string {
 		'          [--actor <name>] [--recovery-ref <ref>]',
 		'          narrow audited recovery of sent_unverified -> approved only when the worker error',
 		'          and worker log prove the batch stopped before any click, fill or submit',
+		'  confirm-sent-unverified <id> --proof-file <path> --approval-ref <ref> --actor <name>',
+		'          one-off verification-only correction for the pinned Weststadt sent_unverified',
+		'          record from its bounded read-only thread-proof JSON; reads no browser, sends nothing',
 		'  send <id>                      placeholder; validates the request and exits non-zero',
 		'  send-live <id> --agent <name>  explicit live send: one guarded worker batch in one tab;',
 		'          [--approval-ref <ref>] [--actor <name>]',
@@ -317,6 +320,37 @@ async function run(argv: string[]): Promise<number> {
 				if (wantsJson) printJson({ ok: true, request: record });
 				else {
 					process.stdout.write(`recovered ${record.id} to ${record.state}\n`);
+					printRequest(record);
+				}
+				return EXIT_CODES.ok;
+			}
+			case 'confirm-sent-unverified': {
+				const parsed = parse(['proof-file', 'approval-ref', 'actor']);
+				if (parsed.positionals.length !== 1) {
+					throw new HousingToolsetError(
+						'validation_error',
+						'confirm-sent-unverified needs exactly one request id'
+					);
+				}
+				const proofFile = requireFlag(parsed.flags, 'proof-file');
+				const approvalRef = requireFlag(parsed.flags, 'approval-ref');
+				const actor = requireFlag(parsed.flags, 'actor');
+				let rawProof: string;
+				try {
+					rawProof = readFileSync(proofFile, 'utf8');
+				} catch {
+					throw new HousingToolsetError('validation_error', 'could not read thread proof file', {
+						path: proofFile
+					});
+				}
+				const record = open().confirmSentUnverified(parsed.positionals[0], {
+					rawProof,
+					approvalRef,
+					actor
+				});
+				if (wantsJson) printJson({ ok: true, request: record });
+				else {
+					process.stdout.write(`verified ${record.id} after sent_unverified\n`);
 					printRequest(record);
 				}
 				return EXIT_CODES.ok;

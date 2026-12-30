@@ -122,7 +122,14 @@ function buildThreadUrl(conversationId: string | null): string | null {
 function validTimestamp(text: string): boolean {
 	const trimmed = text.trim();
 	if (!trimmed || trimmed.length > 60) return false;
-	return /(\d{1,2}\.\d{1,2}\.\d{2,4}|\d{1,2}:\d{2})/.test(trimmed);
+	// WG-Gesucht shows absolute dates/times for older messages and a German
+	// relative label for recent ones ("vor 4 Minuten", "gestern", "gerade eben").
+	if (/(\d{1,2}\.\d{1,2}\.\d{2,4}|\d{1,2}:\d{2})/.test(trimmed)) return true;
+	return (
+		/^vor\s+(?:\d+|ein(?:e|er|em|en|es)?)\s+(?:Minuten?|Stunden?|Tagen?|Wochen?|Monaten?|Jahren?)$/i.test(
+			trimmed
+		) || /^(?:gerade\s+)?eben$|^(?:heute|gestern|vorgestern)$/i.test(trimmed)
+	);
 }
 
 function normalizeMessageText(value: string): string {
