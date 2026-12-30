@@ -528,6 +528,22 @@ export class HousingLedger {
 					state: record.state
 				});
 			}
+			if (record.state === 'failed') {
+				// Only a failure that happened before any send attempt started
+				// (approved -> failed) may return to approved. A failure after
+				// beginSend (sending -> failed) may have reached the platform and
+				// must never be corrected into a second send.
+				const lastFailed = this.db
+					.prepare("SELECT previous_state FROM audit_events WHERE request_id = ? AND event = 'failed' ORDER BY id DESC LIMIT 1")
+					.get(record.id) as { previous_state: string | null } | undefined;
+				if (!lastFailed || lastFailed.previous_state !== 'approved') {
+					throw new HousingToolsetError(
+						'invalid_transition',
+						'a failed draft can only be corrected when the failure happened before a send attempt started',
+						{ from: record.state, to: 'approved', failedFrom: lastFailed?.previous_state ?? null }
+					);
+				}
+			}
 			const metadata = {
 				previousRecipient: record.recipient_name,
 				recipientName,

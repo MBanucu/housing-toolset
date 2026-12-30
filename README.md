@@ -197,7 +197,7 @@ Tests: `tests/wg-gesucht/send.test.ts` calls `runGuardedSend` with injected fake
 - `sent`: the send may have reached the platform; thread verification is pending.
 - `verified`: found in the platform's own thread; thread URL/message id recorded. Terminal.
 - `sent_unverified`: the send may have happened but the thread was not found. Terminal; never retry automatically.
-- `failed`: failure before anything could have reached the platform. An unsent `failed` draft with an approval binding returns to `approved` through `correct-recipient`; no other action sends it.
+- `failed`: failure before anything could have reached the platform. An unsent `failed` draft with an approval binding returns to `approved` through `correct-recipient` only when the failure came from `approved`, not from `sending`; no other action sends it.
 
 Every transition goes through `src/core/state-machine.ts`; invalid transitions are rejected. Audit events are append-only (SQLite triggers reject `UPDATE`/`DELETE`) and secret-looking metadata keys are dropped. See [docs/architecture.md](docs/architecture.md) for the full component and handoff description.
 

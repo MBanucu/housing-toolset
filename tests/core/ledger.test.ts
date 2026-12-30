@@ -306,6 +306,31 @@ test('correctRecipient rejects prepared, sending, sent and post-send states and 
 	});
 });
 
+test('a draft that failed after a send attempt started cannot be corrected or returned to approved', () => {
+	withLedger((ledger) => {
+		// approved -> sending -> failed: the outcome may be unknown, so no correction.
+		const afterStart = ledger.prepare({ ...DRAFT, listingId: '777' }).request.id;
+		ledger.approve(afterStart, { ...APPROVAL, approvalRef: 'msg-77' });
+		ledger.beginSend(afterStart);
+		const failed = ledger.markFailed(afterStart, { reason: 'worker error after click' });
+		assert.equal(failed.state, 'failed');
+		assert.equal(failed.sent_at, null);
+		expectCode(() => ledger.correctRecipient(afterStart, { recipientName: 'M.K', actor: 'freebuff-26' }), 'invalid_transition');
+		const after = ledger.get(afterStart)!;
+		assert.equal(after.state, 'failed');
+		assert.equal(after.recipient_name, 'S.B');
+		assert.equal(ledger.auditEvents(afterStart).at(-1)?.event, 'failed');
+
+		// approved -> failed (no send attempt): correction still returns it to approved.
+		const beforeStart = ledger.prepare({ ...DRAFT, listingId: '888' }).request.id;
+		ledger.approve(beforeStart, { ...APPROVAL, approvalRef: 'msg-88' });
+		ledger.markFailed(beforeStart, { reason: 'nothing was sent' });
+		const restored = ledger.correctRecipient(beforeStart, { recipientName: 'M.K', actor: 'freebuff-26' });
+		assert.equal(restored.state, 'approved');
+		assert.equal(restored.recipient_name, 'M.K');
+	});
+});
+
 test('duplicate prepare returns the existing record and reports a changed hash', () => {
 	withLedger((ledger) => {
 		const first = ledger.prepare(DRAFT).request;
