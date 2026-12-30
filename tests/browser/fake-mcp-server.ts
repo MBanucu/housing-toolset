@@ -19,6 +19,7 @@ type FakeTab = {
   ownerPid: number;
   draftMessage?: string;
   contactOpen?: boolean;
+  modalOpen?: boolean;
   sent?: boolean;
 };
 type FakeSentMessage = { adUrl: string; message: string; conversationId: string; messageId: string };
@@ -58,6 +59,8 @@ const LIVE_SUBMIT_BUTTON = "dialog[aria-modal=true] .flex.justify-end.mt-large b
 const WG_LISTING_URL = "https://www.wg-gesucht.de/wg-zimmer-in-Karlsruhe-Weststadt.14491385.html";
 const WG_CONTACT_URL = "https://www.wg-gesucht.de/nachricht-senden/wg-zimmer-in-Karlsruhe-Weststadt.14491385.html";
 const WG_CONTACT_LINK_SELECTOR = "#utilities_rhs a.wgg-btn-primary[href*='nachricht-senden']";
+const WG_CONTACT_OPEN_SELECTOR = "#ad_detail_contact_sticky";
+const WG_MODAL_CONTACT_LINK_SELECTOR = "#ad_detail_contact_sticky_modal a.wgg-btn-primary[href*='nachricht-senden']";
 const WG_LEGACY_CONTACT_LINK_SELECTOR = "a.wgg-btn-primary[href*='nachricht-senden']";
 const WG_MESSAGE_FIELD = "#message_input";
 const WG_SUBMIT_BUTTON = "#messenger_form button[type=submit]";
@@ -160,13 +163,14 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
       if (existing) {
         existing.url = url;
         existing.title = target.title;
+        existing.modalOpen = false;
         state.maxOpenTabs = Math.max(state.maxOpenTabs, state.tabs.length);
         writeState(state);
         logEvent("navigate", { clientName, id: existing.id, url });
         outputs.push(`navigated tab ${existing.id} to ${url}`);
       } else {
         const id = nextTabId(state.tabs);
-        state.tabs.push({ id, url, title: target.title, owner: clientName, ownerPid: process.pid, contactOpen: false });
+        state.tabs.push({ id, url, title: target.title, owner: clientName, ownerPid: process.pid, contactOpen: false, modalOpen: false });
         state.maxOpenTabs = Math.max(state.maxOpenTabs, state.tabs.length);
         writeState(state);
         currentTabId = id;
@@ -225,35 +229,64 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
       const state = readState();
       const tab = currentTabId ? state.tabs.find((entry) => entry.id === currentTabId) : undefined;
       if (!tab) throw new Error("no current tab for eval");
-      if (line.includes("PRE_SEND_READY_TIMEOUT")) {
-        const state = readState();
-        const tab = currentTabId ? state.tabs.find((entry) => entry.id === currentTabId) : undefined;
-        if (!tab) throw new Error("no current tab for eval");
-        const linkMode = process.env.FAKE_MCP_WG_CONTACT_LINK_MODE ?? "one";
+      const linkMode = process.env.FAKE_MCP_WG_CONTACT_LINK_MODE ?? "one";
+      const openMode = process.env.FAKE_MCP_WG_CONTACT_OPEN_MODE ?? "one";
+      if (line.includes("WGG_CONTACT_MODAL_GUARD")) {
+        // Modal readiness/guard after clicking the sticky contact button: the
+        // modal link must be the unique visible contact target and the
+        // recipient must still match. FAKE_MCP_WG_READY_MODE=timeout models a
+        // bounded modal readiness timeout.
+        logEvent("guard_check", { clientName, id: tab.id, stage: "modal" });
+        if (process.env.FAKE_MCP_WG_READY_MODE === "timeout") throw new Error("PRE_SEND_READY_TIMEOUT");
         if (
           LOGGED_OUT ||
+          linkMode !== "one" ||
+          openMode !== "one" ||
+          !tab.modalOpen ||
           !tab.url.includes("wg-gesucht.de") ||
           tab.url.includes("/nachricht-senden/") ||
           tab.url.includes("/nachrichten.html")
         ) {
+          throw new Error("PRE_SEND_LOGIN_REQUIRED");
+        }
+        outputs.push(`✓ ${line}\ncontact_modal_ready`);
+        continue;
+      }
+      if (line.includes("WGG_CONTACT_READY")) {
+        // Event-driven load readiness after goto. FAKE_MCP_WG_READY_MODE=timeout
+        // models a bounded readiness timeout; link/open target modes are left
+        // to the pre-click guard so zero/multiple target cases exercise it.
+        if (process.env.FAKE_MCP_WG_READY_MODE === "timeout") throw new Error("PRE_SEND_READY_TIMEOUT");
+        if (
+          LOGGED_OUT ||
+          !tab.url.includes("wg-gesucht.de") ||
+          tab.url.includes("/nachricht-senden/") ||
+          tab.url.includes("/nachrichten.html") ||
+          (process.env.FAKE_MCP_WG_VIEWPORT === "narrow" && line.includes("#utilities_rhs"))
+        ) {
           throw new Error("PRE_SEND_READY_TIMEOUT");
         }
-        outputs.push(`✓ ${line}\ncontact_ready`);
+        logEvent("readiness_check", { clientName, id: tab.id });
+        outputs.push(`✓ ${line}\ncontact_load_ready`);
         continue;
       }
       if (line.includes("PRE_SEND_LOGIN_REQUIRED")) {
         if (line.includes("nachricht-senden")) {
           // WG pre-click guard: the logged-in listing page must be open, show
-          // exactly one visible contact link and show the approved recipient.
-          // FAKE_MCP_WG_CONTACT_LINK_MODE models zero ("none") or multiple
-          // ("multiple") visible links; the guard must stop before any click.
-          const linkMode = process.env.FAKE_MCP_WG_CONTACT_LINK_MODE ?? "one";
+          // exactly one visible sticky contact button, exactly one modal
+          // contact link, and the approved recipient. FAKE_MCP_WG_CONTACT_LINK_MODE
+          // and FAKE_MCP_WG_CONTACT_OPEN_MODE model zero ("none") or multiple
+          // ("multiple") visible targets; the guard must stop before any click.
+          logEvent("guard_check", { clientName, id: tab.id, stage: "pre_contact" });
           if (
             LOGGED_OUT ||
             linkMode !== "one" ||
+            openMode !== "one" ||
+            tab.modalOpen ||
             !tab.url.includes("wg-gesucht.de") ||
             tab.url.includes("/nachricht-senden/") ||
-            tab.url.includes("/nachrichten.html")
+            tab.url.includes("/nachrichten.html") ||
+            (process.env.FAKE_MCP_WG_VIEWPORT === "narrow" && line.includes("#utilities_rhs"))
           ) {
             throw new Error("PRE_SEND_LOGIN_REQUIRED");
           }
@@ -350,9 +383,46 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
         outputs.push("clicked #viewad-contact-button");
         continue;
       }
+      if (selector === WG_CONTACT_OPEN_SELECTOR) {
+        const linkMode = process.env.FAKE_MCP_WG_CONTACT_LINK_MODE ?? "one";
+        const openMode = process.env.FAKE_MCP_WG_CONTACT_OPEN_MODE ?? "one";
+        if (LOGGED_OUT) throw new Error("contact button is behind a login gate");
+        if (openMode === "multiple") {
+          throw new Error(
+            `${selector} matched 3 elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)`
+          );
+        }
+        if (openMode === "none") throw new Error(`${selector} matched 0 elements`);
+        if (linkMode === "multiple") {
+          throw new Error(
+            `${WG_MODAL_CONTACT_LINK_SELECTOR} matched 3 elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)`
+          );
+        }
+        if (linkMode === "none") throw new Error(`${WG_MODAL_CONTACT_LINK_SELECTOR} matched 0 elements`);
+        tab.modalOpen = true;
+        writeState(state);
+        logEvent("contact_modal_open", { clientName, id: tab.id });
+        outputs.push(`clicked ${selector}`);
+        continue;
+      }
       if (selector === WG_CONTACT_LINK_SELECTOR) {
+        if (process.env.FAKE_MCP_WG_VIEWPORT === "narrow") {
+          throw new Error(`${selector} is hidden at the 960px viewport`);
+        }
+        if (LOGGED_OUT) throw new Error("contact link is behind a login gate");
+        tab.url = WG_CONTACT_URL;
+        tab.title = "Nachricht senden an Jonas Huber WG-Zimmer in Karlsruhe-Weststadt :: WG-Gesucht.de";
+        tab.contactOpen = true;
+        writeState(state);
+        logEvent("form_open", { clientName, id: tab.id });
+        logEvent("navigate", { clientName, id: tab.id, url: tab.url });
+        outputs.push(`clicked ${selector}`);
+        continue;
+      }
+      if (selector === WG_MODAL_CONTACT_LINK_SELECTOR) {
         const linkMode = process.env.FAKE_MCP_WG_CONTACT_LINK_MODE ?? "one";
         if (LOGGED_OUT) throw new Error("contact link is behind a login gate");
+        if (!tab.modalOpen) throw new Error(`${selector} is hidden until the sticky contact button opens the modal`);
         if (linkMode === "multiple") {
           throw new Error(
             `${selector} matched 3 elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)`
@@ -362,6 +432,7 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
         tab.url = WG_CONTACT_URL;
         tab.title = "Nachricht senden an Jonas Huber WG-Zimmer in Karlsruhe-Weststadt :: WG-Gesucht.de";
         tab.contactOpen = true;
+        tab.modalOpen = false;
         writeState(state);
         logEvent("form_open", { clientName, id: tab.id });
         logEvent("navigate", { clientName, id: tab.id, url: tab.url });

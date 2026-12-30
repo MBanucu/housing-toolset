@@ -13,10 +13,23 @@ import { HousingToolsetError } from './errors.ts';
 
 export const LEGACY_WG_CONTACT_LINK_SELECTOR = "a.wgg-btn-primary[href*='nachricht-senden']";
 export const WG_CONTACT_LINK_SELECTOR = "#utilities_rhs a.wgg-btn-primary[href*='nachricht-senden']";
+// Current narrow/desktop contact flow: the sticky button opens the modal and
+// the modal's unique contact link is the only contact target that is clicked.
+export const WG_CONTACT_OPEN_SELECTOR = '#ad_detail_contact_sticky';
+export const WG_MODAL_CONTACT_LINK_SELECTOR =
+	"#ad_detail_contact_sticky_modal a.wgg-btn-primary[href*='nachricht-senden']";
 export const RECOVERABLE_WG_CONTACT_LINK_SELECTORS = [
 	LEGACY_WG_CONTACT_LINK_SELECTOR,
-	WG_CONTACT_LINK_SELECTOR
+	WG_CONTACT_LINK_SELECTOR,
+	WG_MODAL_CONTACT_LINK_SELECTOR
 ] as const;
+
+// Command sequence positions shared with buildSendCommands:
+// 0 goto, 1 load-readiness eval, 2 pre-contact guard eval, 3 open modal,
+// 4 modal-readiness/guard eval, 5 click the unique modal contact link.
+// Indices 0-4 cannot submit the contact form; index 3 only opens the modal.
+export const WG_CONTACT_CLICK_COMMAND_INDEX = 5;
+export const WG_PRE_CONTACT_COMMAND_KINDS = ['goto', 'eval', 'eval', 'click', 'eval'] as const;
 
 // The legacy fallback (rows whose send_error predates stored preSendProof)
 // is pinned to the one approved pre-click record: Weststadt draft

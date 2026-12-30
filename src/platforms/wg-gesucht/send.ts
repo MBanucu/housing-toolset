@@ -27,24 +27,30 @@
 //
 // The contact link, message field and submit button selectors below were
 // checked read-only against the logged-in WG-Gesucht pages on 2026-12-30.
-// The real listing has three matching "Nachricht senden" anchors: one in a
-// hidden modal, one visible in `#utilities_rhs`, and one in the hidden
-// `.contact_box_sticky` clone. `click` uses Playwright strict mode, so the
-// selector is scoped to the unique visible link in `#utilities_rhs`; the
-// pre-click guard also requires exactly one visible match. The visible
-// recipient name is `.rhs_contact_information .user_profile_info p.mb0`; the
-// `.contact_box_sticky b` fallback is accepted only when that element is
-// visible. The contact link still carries the `auth_required` class while
-// logged in, so the guard checks the visible recipient and the contact form,
-// not that class. The thread markup read by `messages.ts` and opened from the
-// conversation list was checked read-only on the logged-in account on
-// 2026-12-30.
+// The listing has three matching "Nachricht senden" anchors: one in a hidden
+// modal, one in `#utilities_rhs`, and one in the hidden `.contact_box_sticky`
+// clone. At the 960 px viewport `#utilities_rhs` and its link are hidden, but
+// the round button `#ad_detail_contact_sticky` is visible and opens
+// `#ad_detail_contact_sticky_modal`, which holds the unique modal contact link.
+// The send flow therefore clicks the visible sticky button, waits for the
+// modal contact link to become visible, and clicks that unique modal link.
+// Both pre-click guards require exactly one visible sticky button, one modal
+// contact link, and a visible approved recipient (the narrow layout shows the
+// name in `.bottom_contact_box .user_profile_info p.mb0`, the desktop layout in
+// `.rhs_contact_information .user_profile_info p.mb0`; `.contact_box_sticky b`
+// is accepted only while visible). The contact link still carries the
+// `auth_required` class while logged in, so the guards check the visible
+// recipient and contact targets, not that class. The thread markup read by
+// `messages.ts` and opened from the conversation list was checked read-only on
+// the logged-in account on 2026-12-30.
 
 import { detectHumanCheck, HUMAN_CHECK_MESSAGE, HUMAN_CHECK_URL_PATTERNS } from './human-check.ts';
 import { HousingToolsetError } from '../../core/errors.ts';
 import { sha256Hex, type HousingLedger, type RequestRecord } from '../../core/ledger.ts';
 import {
-	WG_CONTACT_LINK_SELECTOR,
+	WG_CONTACT_CLICK_COMMAND_INDEX,
+	WG_CONTACT_OPEN_SELECTOR,
+	WG_MODAL_CONTACT_LINK_SELECTOR,
 	boundedWorkerErrorForAudit,
 	parseStrictContactClickProof,
 	parseWorkerErrorCommand
@@ -58,26 +64,42 @@ import { tryParseListingUrl } from './url.ts';
 export const MESSAGES_URL = 'https://www.wg-gesucht.de/nachrichten.html';
 
 // Selectors checked read-only on the logged-in WG-Gesucht pages on 2026-12-30:
-// the visible "Nachricht senden" link lives in `#utilities_rhs` and points to
-// /nachricht-senden/<slug>.<id>.html; the contact page has form#messenger_form
-// with textarea#message_input (name=content) and a submit button.
-export const CONTACT_LINK_SELECTOR = WG_CONTACT_LINK_SELECTOR;
+// the narrow layout exposes the sticky button that opens the modal contact
+// link; the modal link points to /nachricht-senden/<slug>.<id>.html. The
+// contact page has form#messenger_form with textarea#message_input
+// (name=content) and a submit button.
+export const CONTACT_OPEN_SELECTOR = WG_CONTACT_OPEN_SELECTOR;
+export const CONTACT_LINK_SELECTOR = WG_MODAL_CONTACT_LINK_SELECTOR;
 export const MESSAGE_FIELD_SELECTOR = '#message_input';
 export const SUBMIT_BUTTON_SELECTOR = '#messenger_form button[type=submit]';
 
 export const READINESS_TIMEOUT_MS = 3000;
+export const MODAL_READINESS_TIMEOUT_MS = 3000;
 export const PRE_SEND_READY_TIMEOUT_MARKER = 'PRE_SEND_READY_TIMEOUT';
+// Eval markers let the fake daemon and tests identify readiness/modal checks.
+export const CONTACT_READY_MARKER = 'WGG_CONTACT_READY';
+export const CONTACT_MODAL_GUARD_MARKER = 'WGG_CONTACT_MODAL_GUARD';
 
+const VISIBLE_HELPER =
+	'(el)=>{if(!el)return false;const r=el.getBoundingClientRect();const s=getComputedStyle(el);return r.width>0&&r.height>0&&s.display!=="none"&&s.visibility!=="hidden"&&s.opacity!=="0"}';
+
+// Event-driven readiness after goto: wait for the page to finish loading and
+// for the visible sticky contact button plus the modal contact link to exist.
+// Uses the load/readystatechange events and a MutationObserver, not a fixed
+// sleep or polling. The timeout throws a pre-click marker that the adapter
+// releases back to approved instead of ending terminal sent_unverified.
 export function buildReadinessCommand(timeoutMs: number = READINESS_TIMEOUT_MS): string {
-	const visible = '(el)=>{if(!el)return false;const r=el.getBoundingClientRect();const s=getComputedStyle(el);return r.width>0&&r.height>0&&s.display!=="none"&&s.visibility!=="hidden"&&s.opacity!=="0"}';
-	return `eval (async ()=>{const timeoutMs=${timeoutMs};const visible=${visible};const ready=()=>document.readyState==="complete"&&[...document.querySelectorAll('a[href*="nachricht-senden"]')].some(visible);if(ready())return "contact_ready";await new Promise((resolve)=>{const finish=()=>{observer.disconnect();window.removeEventListener("load",onLoad);clearTimeout(timer);resolve()};const onLoad=()=>{if(ready())finish()};const observer=new MutationObserver(()=>{if(ready())finish()});observer.observe(document.documentElement,{childList:true,subtree:true,attributes:true});window.addEventListener("load",onLoad);const timer=setTimeout(finish,timeoutMs)});if(!ready())throw new Error("${PRE_SEND_READY_TIMEOUT_MARKER}");return "contact_ready"})()`;
+	return `eval (async ()=>{/* ${CONTACT_READY_MARKER} */const timeoutMs=${timeoutMs};const visible=${VISIBLE_HELPER};const openSel=${JSON.stringify(CONTACT_OPEN_SELECTOR)};const linkSel=${JSON.stringify(CONTACT_LINK_SELECTOR)};const ready=()=>document.readyState==="complete"&&visible(document.querySelector(openSel))&&!!document.querySelector(linkSel);if(ready())return "contact_ready";const ok=await new Promise((resolve)=>{let done=false;const finish=(value)=>{if(done)return;done=true;observer.disconnect();window.removeEventListener("load",onLoad);document.removeEventListener("readystatechange",onLoad);clearTimeout(timer);resolve(value)};const check=()=>{if(ready())finish(true)};const onLoad=check;const observer=new MutationObserver(check);if(document.documentElement)observer.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:["class","style","hidden","aria-hidden"]});window.addEventListener("load",onLoad);document.addEventListener("readystatechange",onLoad);const timer=setTimeout(()=>finish(ready()),timeoutMs);check()});if(!ok)throw new Error("${PRE_SEND_READY_TIMEOUT_MARKER}");return "contact_ready"})()`;
 }
-// Guard before any click: the logged-in listing must show exactly one visible
-// contact link (Playwright strict mode needs a unique click target) and a
-// visible approved recipient name. On a logged-out page the contact box shows
-// "Private:r Nutzer:in" instead of the name, so the guard throws and the worker
-// stops the batch before the contact link is clicked. The adapter maps this
-// marker to `login_required` and releases the draft back to `approved`.
+
+// Guard before any click: the logged-in listing must show exactly one sticky
+// contact button, exactly one modal contact link, and a visible approved
+// recipient name. At 960 px the recipient is in `.bottom_contact_box`; on
+// desktop it is in `.rhs_contact_information`. On a logged-out page the
+// contact box shows "Private:r Nutzer:in" instead of the name, so the guard
+// throws and the worker stops the batch before any click. The adapter maps
+// this marker to `login_required` (or the readiness timeout marker) and
+// releases the draft back to `approved`.
 export const PRE_SEND_GUARD_MARKER = 'PRE_SEND_LOGIN_REQUIRED';
 // Marks the list-page eval that opens the matching conversation thread. The
 // eval schedules the link click on the current tab; the following wait lets
@@ -102,7 +124,20 @@ export const THREAD_MESSAGE_TEXT_CAP = 4000;
 
 export function buildPreSendGuardCommand(recipientName: string): string {
 	const wanted = normalizeName(recipientName);
-	return `eval (()=>{const sel=${JSON.stringify(CONTACT_LINK_SELECTOR)};const visible=(el)=>{if(!el)return false;const r=el.getBoundingClientRect();const s=getComputedStyle(el);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'&&s.opacity!=='0'};const links=[...document.querySelectorAll(sel)];if(links.length!==1||!visible(links[0])){throw new Error('${PRE_SEND_GUARD_MARKER}')}const names=[...document.querySelectorAll('.rhs_contact_information .user_profile_info p.mb0, .contact_box_sticky b, .user_profile_info b')].filter(visible);const norm=(v)=>String(v||'').replace(/\\s+/g,' ').trim().toLowerCase();if(!names.some((el)=>norm(el.textContent).includes(${JSON.stringify(wanted)}))){throw new Error('${PRE_SEND_GUARD_MARKER}')}return 'contact_ready'})()`;
+	return `eval (()=>{const openSel=${JSON.stringify(CONTACT_OPEN_SELECTOR)};const linkSel=${JSON.stringify(CONTACT_LINK_SELECTOR)};const visible=${VISIBLE_HELPER};const openers=[...document.querySelectorAll(openSel)];if(openers.length!==1||!visible(openers[0])){throw new Error('${PRE_SEND_GUARD_MARKER}')}const links=[...document.querySelectorAll(linkSel)];if(links.length!==1){throw new Error('${PRE_SEND_GUARD_MARKER}')}const names=[...document.querySelectorAll('.rhs_contact_information .user_profile_info p.mb0, .bottom_contact_box .user_profile_info p.mb0, .contact_box_sticky b, .user_profile_info b')].filter(visible);const norm=(v)=>String(v||'').replace(/\\s+/g,' ').trim().toLowerCase();if(!names.some((el)=>norm(el.textContent).includes(${JSON.stringify(wanted)}))){throw new Error('${PRE_SEND_GUARD_MARKER}')}return 'contact_ready'})()`;
+}
+
+// After the visible sticky button is clicked, wait (with MutationObserver and a
+// bounded timeout) until the modal contact link is visible, then re-check the
+// visible approved recipient and that the modal link is the unique visible
+// contact target. This prevents clicking a hidden link or a wrong recipient if
+// the modal did not open or the recipient changed during the transition.
+export function buildModalContactGuardCommand(
+	recipientName: string,
+	timeoutMs: number = MODAL_READINESS_TIMEOUT_MS
+): string {
+	const wanted = normalizeName(recipientName);
+	return `eval (async ()=>{/* ${CONTACT_MODAL_GUARD_MARKER} */const timeoutMs=${timeoutMs};const visible=${VISIBLE_HELPER};const linkSel=${JSON.stringify(CONTACT_LINK_SELECTOR)};const namesSel='.rhs_contact_information .user_profile_info p.mb0, .bottom_contact_box .user_profile_info p.mb0, .contact_box_sticky b, .user_profile_info b';const norm=(v)=>String(v||'').replace(/\\s+/g,' ').trim().toLowerCase();const ready=()=>visible(document.querySelector(linkSel));if(!ready()){const ok=await new Promise((resolve)=>{let done=false;const finish=(value)=>{if(done)return;done=true;observer.disconnect();clearTimeout(timer);resolve(value)};const check=()=>{if(ready())finish(true)};const observer=new MutationObserver(check);if(document.documentElement)observer.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:["class","style","hidden","aria-hidden"]});const timer=setTimeout(()=>finish(ready()),timeoutMs);check()});if(!ok)throw new Error("${PRE_SEND_READY_TIMEOUT_MARKER}");}const links=[...document.querySelectorAll(linkSel)];if(links.length!==1||!visible(links[0]))throw new Error('${PRE_SEND_GUARD_MARKER}');const names=[...document.querySelectorAll(namesSel)].filter(visible);if(!names.some((el)=>norm(el.textContent).includes(${JSON.stringify(wanted)})))throw new Error('${PRE_SEND_GUARD_MARKER}');return "contact_modal_ready"})()`;
 }
 
 export function buildOpenThreadCommand(listingTitle: string): string {
@@ -210,6 +245,8 @@ export function buildSendCommands(
 		`goto ${listingUrl}`,
 		buildReadinessCommand(),
 		buildPreSendGuardCommand(recipientName),
+		`click ${JSON.stringify(CONTACT_OPEN_SELECTOR)}`,
+		buildModalContactGuardCommand(recipientName),
 		`click ${JSON.stringify(CONTACT_LINK_SELECTOR)}`,
 		`wait ${CONTACT_WAIT_MS}`,
 		`fill ${JSON.stringify(MESSAGE_FIELD_SELECTOR)} ${JSON.stringify(messageText)}`,
@@ -265,13 +302,17 @@ export function classifySendBatchFailure(
 	let failureStage: 'before_contact_click' | 'contact_click_not_executed' | 'after_contact_click' | 'unknown' =
 		'unknown';
 	let preSendProof = false;
-	if (strictProof && failedCommandIndex === 3) {
+	if (strictProof && failedCommandIndex === WG_CONTACT_CLICK_COMMAND_INDEX) {
 		failureStage = 'contact_click_not_executed';
 		preSendProof = true;
-	} else if (failedCommandIndex === 0 || failedCommandIndex === 1 || failedCommandIndex === 2) {
+	} else if (
+		failedCommandIndex !== null &&
+		failedCommandIndex >= 0 &&
+		failedCommandIndex < WG_CONTACT_CLICK_COMMAND_INDEX
+	) {
 		failureStage = 'before_contact_click';
 		preSendProof = true;
-	} else if (failedCommandIndex !== null && failedCommandIndex >= 3) {
+	} else if (failedCommandIndex !== null && failedCommandIndex > WG_CONTACT_CLICK_COMMAND_INDEX) {
 		failureStage = 'after_contact_click';
 	}
 	return {
@@ -292,7 +333,7 @@ export function extractVerificationOutput(result: WorkerRunResult): string | nul
 	return typeof result.output === 'string' && result.output.trim() !== '' ? result.output : null;
 }
 
-/** True when the batch stopped at the pre-click guard before any click. */
+/** True when the batch stopped at pre-click readiness or a guard before any click. */
 export function isLoginGateFailure(result: WorkerRunResult): boolean {
 	if (result.ok) return false;
 	const text = `${result.message ?? ''}\n${result.output ?? ''}`;
@@ -541,12 +582,12 @@ export async function runGuardedSend(
 	// draft goes back to approved and can be sent again after login.
 	if (isLoginGateFailure(batch)) {
 		ledger.releaseLoginRequired(record.id, {
-			reason: 'login required or approved recipient not shown before any click: pre-send guard failed',
+			reason: 'page not ready, login required, or approved recipient/contact target not shown before any click: pre-send readiness/guard failed',
 			actor
 		});
 		throw new HousingToolsetError(
 			'login_required',
-			'not logged in on WG-Gesucht or the listing does not show the approved recipient; log in in Chrome, then send the same approved draft again',
+			'WG-Gesucht page did not become ready, is logged out, or does not show the approved recipient and a unique visible contact target; try the same approved draft again',
 			{ requestId: record.id, state: 'approved', code: batch.code ?? 'tool_error' }
 		);
 	}
