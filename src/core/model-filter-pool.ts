@@ -140,7 +140,10 @@ export async function autoSelectFilterModels(
 				selected.push(modelId);
 				already.add(modelId);
 			} else {
-				skipped.push({ modelId, reason: result.reason ?? 'not available' });
+				// Keep one entry per model even across re-probe rounds.
+				if (!skipped.some((entry) => entry.modelId === modelId)) {
+					skipped.push({ modelId, reason: result.reason ?? 'not available' });
+				}
 			}
 		}
 	}

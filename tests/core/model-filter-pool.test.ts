@@ -159,3 +159,22 @@ test('autoSelectFilterModels treats a thrown probe as unavailable', async () => 
 	assert.deepEqual(result.selected, ['glyph/glyph-cluster', 'upstage/solar-mini4']);
 	assert.equal(result.enough, true);
 });
+
+test('autoSelectFilterModels de-duplicates skipped models across rounds', async () => {
+	let round = 0;
+	const result = await autoSelectFilterModels({
+		candidates: ['flint/flint-1.1', 'glyph/glyph-cluster'],
+		maxRounds: 2,
+		probe: async (modelId) => {
+			if (modelId === 'flint/flint-1.1') {
+				round++;
+				return { available: false, reason: 'purchase_in_use' };
+			}
+			return { available: true };
+		},
+	});
+	assert.equal(result.rounds, 2);
+	const flintEntries = result.skipped.filter((entry) => entry.modelId === 'flint/flint-1.1');
+	assert.equal(flintEntries.length, 1);
+	assert.equal(result.enough, false);
+});
