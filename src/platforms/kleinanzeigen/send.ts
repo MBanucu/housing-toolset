@@ -12,10 +12,11 @@
 // owned tab once at the end of the batch.
 //
 // The real Browser MCP `eval` prints `compactJson(result)` capped at 10,000
-// characters by default, so the verification eval returns a small structured
+// characters by default, and the worker's tool output prefixes it with a
+// `✓ eval ...` trace line. The verification eval returns a small structured
 // payload (recipient list names, header ad title, last outbound bubbles) that
-// fits that cap; the adapter decodes the JSON string. A truncated or
-// unparseable payload ends terminal `sent_unverified`.
+// fits that cap; the adapter decodes the JSON string or its trace-prefixed
+// form. A truncated or unparseable payload ends terminal `sent_unverified`.
 //
 // The contact button, dialog field, send button and messages-page selectors
 // below were checked read-only against the real logged-in pages on

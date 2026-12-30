@@ -318,6 +318,15 @@ test('verification payload decoding accepts compactJson objects, JSON-encoded st
 	assert.equal(decoded.recipients.length, 1);
 	assert.equal(decoded.outbound[0].id, MESSAGE_ID);
 
+	// Real worker output prefixes the daemon payload with a `✓ eval ...` trace
+	// line. The parser must accept that shape as well as raw compactJson.
+	const tracePrefixed = `✓ ${VERIFICATION_EVAL_COMMAND}\n${JSON.stringify(payload)}`;
+	const decodedTrace = parseVerificationPayload(tracePrefixed);
+	assert.ok(decodedTrace);
+	assert.equal(decodedTrace.recipients.length, 1);
+	assert.equal(decodedTrace.outbound[0].id, MESSAGE_ID);
+	assert.equal(decodedTrace.title, LISTING_TITLE);
+
 	// If the eval returned a string, compactJson gives a JSON-encoded string
 	// that decodes to the JSON object string.
 	const doubleEncoded = JSON.stringify(JSON.stringify(payload));
@@ -325,9 +334,11 @@ test('verification payload decoding accepts compactJson objects, JSON-encoded st
 	assert.ok(decodedDouble);
 	assert.equal(decodedDouble.title, LISTING_TITLE);
 
-	// A truncated payload (daemon 10,000-character cap) never verifies.
+	// A truncated payload (daemon 10,000-character cap) never verifies, even
+	// when the trace line is present.
 	const truncated = JSON.stringify(payload).slice(0, 40);
 	assert.equal(parseVerificationPayload(truncated), null);
+	assert.equal(parseVerificationPayload(`✓ ${VERIFICATION_EVAL_COMMAND}\n${truncated}`), null);
 
 	const h = seed();
 	try {
