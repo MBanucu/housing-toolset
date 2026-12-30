@@ -1,0 +1,391 @@
+// Offline tests for the SQLite ledger, audit trail and draft/approval state
+// machine (issue 2). No network, browser or platform calls.
+
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { HousingToolsetError, isHousingToolsetError } from '../../src/core/errors.ts';
+import { HousingLedger, sanitizeMetadata, sha256Hex } from '../../src/core/ledger.ts';
+import {
+	ALLOWED_TRANSITIONS,
+	REQUEST_STATES,
+	assertTransition,
+	canTransition,
+	isTerminalState,
+	type RequestState
+} from '../../src/core/state-machine.ts';
+
+const MESSAGE = 'Guten Tag,\n\nbitte senden Sie mir ein Mietangebot.\n\nMit freundlichen Grüßen\nMichael Banucu';
+const MESSAGE_HASH = sha256Hex(MESSAGE);
+
+const DRAFT = {
+	platform: 'kleinanzeigen',
+	listingUrl: 'https://www.kleinanzeigen.de/s-anzeige/moebliertes-wg-zimmer/3607062728-199-9187',
+	listingId: '3607062728',
+	recipientName: 'S.B',
+	purpose: 'mietangebot',
+	messageText: MESSAGE
+};
+
+const APPROVAL = { approvalRef: 'msg-52', approver: 'michael', messageSha256: MESSAGE_HASH };
+
+function withLedger<T>(fn: (ledger: HousingLedger, dir: string) => T): T {
+	const dir = mkdtempSync(join(tmpdir(), 'housing-core-'));
+	const ledger = new HousingLedger({ stateDir: dir });
+	try {
+		return fn(ledger, dir);
+	} finally {
+		ledger.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+function expectCode(fn: () => unknown, code: string): HousingToolsetError {
+	try {
+		fn();
+	} catch (error) {
+		assert.ok(isHousingToolsetError(error), `expected HousingToolsetError, got ${String(error)}`);
+		assert.equal(error.code, code, `unexpected error code: ${error.message}`);
+		return error;
+	}
+	assert.fail(`expected error ${code}, but no error was thrown`);
+}
+
+function preparedApproved(ledger: HousingLedger, draft = DRAFT, approval = APPROVAL): string {
+	const { request } = ledger.prepare(draft);
+	ledger.approve(request.id, approval);
+	return request.id;
+}
+
+test('happy path prepared -> approved -> sending -> sent -> verified with audit rows', () => {
+	withLedger((ledger) => {
+		const prepared = ledger.prepare(DRAFT, { actor: 'freebuff-27' });
+		assert.equal(prepared.duplicate, false);
+		assert.equal(prepared.request.state, 'prepared');
+		assert.equal(prepared.request.message_sha256, MESSAGE_HASH);
+		assert.equal(prepared.request.message_text, MESSAGE);
+		assert.equal(prepared.request.approval_ref, null);
+		const id = prepared.request.id;
+
+		const approved = ledger.approve(id, APPROVAL);
+		assert.equal(approved.state, 'approved');
+		assert.equal(approved.approval_ref, 'msg-52');
+		assert.equal(approved.approver, 'michael');
+		assert.ok(approved.approved_at);
+		assert.equal(approved.message_sha256, MESSAGE_HASH);
+
+		const sending = ledger.beginSend(id, { approvalRef: 'msg-52', actor: 'freebuff-27' });
+		assert.equal(sending.state, 'sending');
+
+		const sent = ledger.markSent(id, { conversationId: 'h9:bdlpww:2q770hv88', platformMessageId: 'm-1' });
+		assert.equal(sent.state, 'sent');
+		assert.ok(sent.sent_at);
+		assert.equal(sent.conversation_id, 'h9:bdlpww:2q770hv88');
+		assert.equal(sent.platform_message_id, 'm-1');
+
+		const verified = ledger.markVerified(id, {
+			threadUrl: 'https://www.kleinanzeigen.de/m-nachrichten.html',
+			actor: 'freebuff-27'
+		});
+		assert.equal(verified.state, 'verified');
+		assert.ok(verified.verified_at);
+		assert.equal(verified.verified_thread_url, 'https://www.kleinanzeigen.de/m-nachrichten.html');
+
+		const audit = ledger.auditEvents(id);
+		assert.deepEqual(
+			audit.map((event) => [event.event, event.previous_state, event.new_state]),
+			[
+				['prepared', null, 'prepared'],
+				['approved', 'prepared', 'approved'],
+				['send_started', 'approved', 'sending'],
+				['sent', 'sending', 'sent'],
+				['verified', 'sent', 'verified']
+			]
+		);
+		assert.equal(audit[0].actor, 'freebuff-27');
+		for (const event of audit) {
+			assert.ok(event.created_at.length > 0);
+			assert.doesNotThrow(() => JSON.parse(event.metadata));
+		}
+		assert.equal(ledger.status().byState.verified, 1);
+		assert.equal(ledger.status().total, 1);
+	});
+});
+
+test('every transition outside the allowlist is rejected', () => {
+	for (const from of REQUEST_STATES) {
+		for (const to of REQUEST_STATES) {
+			if (canTransition(from, to)) {
+				assert.doesNotThrow(() => assertTransition(from, to));
+			} else {
+				expectCode(() => assertTransition(from, to), 'invalid_transition');
+			}
+		}
+	}
+	for (const terminal of ['verified', 'failed', 'sent_unverified'] as const) {
+		assert.equal(isTerminalState(terminal), true);
+		assert.deepEqual(ALLOWED_TRANSITIONS[terminal], []);
+	}
+	assert.equal(isTerminalState('prepared'), false);
+});
+
+test('terminal states are immutable through the ledger API', () => {
+	withLedger((ledger) => {
+		// verified cannot move anywhere
+		const verifiedId = preparedApproved(ledger);
+		ledger.beginSend(verifiedId);
+		ledger.markSent(verifiedId);
+		ledger.markVerified(verifiedId, { threadUrl: 'https://example.org/thread/1' });
+		expectCode(() => ledger.approve(verifiedId, APPROVAL), 'invalid_transition');
+		expectCode(() => ledger.beginSend(verifiedId), 'invalid_transition');
+		expectCode(() => ledger.markFailed(verifiedId, { reason: 'late' }), 'invalid_transition');
+		expectCode(() => ledger.markSentUnverified(verifiedId, { reason: 'late' }), 'invalid_transition');
+		assert.equal(ledger.get(verifiedId)?.state, 'verified');
+
+		// failed cannot move anywhere
+		const failedDraft = { ...DRAFT, listingId: '111' };
+		const failed = ledger.prepare(failedDraft).request;
+		const failedRow = ledger.markFailed(failed.id, { reason: 'listing removed' });
+		assert.equal(failedRow.state, 'failed');
+		assert.equal(failedRow.last_error, 'listing removed');
+		expectCode(() => ledger.approve(failed.id, APPROVAL), 'invalid_transition');
+		expectCode(() => ledger.markFailed(failed.id, { reason: 'again' }), 'invalid_transition');
+		assert.equal(ledger.get(failed.id)?.state, 'failed');
+
+		// sent_unverified cannot move anywhere
+		const unverifiedDraft = { ...DRAFT, listingId: '222' };
+		const unverified = ledger.prepare(unverifiedDraft).request;
+		ledger.approve(unverified.id, { ...APPROVAL, approvalRef: 'msg-53' });
+		ledger.beginSend(unverified.id);
+		const unverifiedRow = ledger.markSentUnverified(unverified.id, { reason: 'send click not confirmed in thread' });
+		assert.equal(unverifiedRow.state, 'sent_unverified');
+		expectCode(() => ledger.beginSend(unverified.id), 'invalid_transition');
+		expectCode(() => ledger.markSent(unverified.id), 'invalid_transition');
+		expectCode(() => ledger.markVerified(unverified.id, { threadUrl: 'https://example.org/t' }), 'invalid_transition');
+		expectCode(() => ledger.markFailed(unverified.id, { reason: 'retry' }), 'invalid_transition');
+		assert.equal(ledger.get(unverified.id)?.state, 'sent_unverified');
+	});
+});
+
+test('skipped and out-of-order transitions are rejected by the ledger', () => {
+	withLedger((ledger) => {
+		const id = ledger.prepare(DRAFT).request.id;
+		expectCode(() => ledger.markSent(id), 'invalid_transition');
+		expectCode(() => ledger.markSentUnverified(id, { reason: 'x' }), 'invalid_transition');
+		expectCode(() => ledger.markVerified(id, { threadUrl: 'https://example.org/t' }), 'invalid_transition');
+		expectCode(() => ledger.beginSend(id), 'invalid_transition');
+		assert.equal(ledger.get(id)?.state, 'prepared');
+
+		ledger.approve(id, APPROVAL);
+		expectCode(() => ledger.markVerified(id, { threadUrl: 'https://example.org/t' }), 'invalid_transition');
+		expectCode(() => ledger.markSent(id), 'invalid_transition');
+		expectCode(() => ledger.approve(id, APPROVAL), 'invalid_transition');
+		assert.equal(ledger.get(id)?.state, 'approved');
+
+		ledger.beginSend(id);
+		expectCode(() => ledger.beginSend(id), 'invalid_transition');
+		expectCode(() => ledger.approve(id, APPROVAL), 'invalid_transition');
+		expectCode(() => ledger.markVerified(id, { threadUrl: 'https://example.org/t' }), 'invalid_transition');
+		assert.equal(ledger.get(id)?.state, 'sending');
+
+		ledger.markSent(id);
+		expectCode(() => ledger.markSentUnverified(id, { reason: 'x' }), 'invalid_transition');
+		expectCode(() => ledger.beginSend(id), 'invalid_transition');
+		assert.equal(ledger.get(id)?.state, 'sent');
+	});
+});
+
+test('duplicate prepare returns the existing record and reports a changed hash', () => {
+	withLedger((ledger) => {
+		const first = ledger.prepare(DRAFT).request;
+		const same = ledger.prepare(DRAFT);
+		assert.equal(same.duplicate, true);
+		assert.equal(same.hashMismatch, false);
+		assert.equal(same.request.id, first.id);
+
+		const changed = ledger.prepare({ ...DRAFT, messageText: `${MESSAGE}\n\nPS: bitte um Rückruf.` });
+		assert.equal(changed.duplicate, true);
+		assert.equal(changed.hashMismatch, true);
+		assert.equal(changed.request.id, first.id);
+		assert.equal(changed.request.message_text, MESSAGE);
+		assert.equal(changed.request.message_sha256, MESSAGE_HASH);
+
+		assert.equal(ledger.list().length, 1);
+		assert.equal(ledger.auditEvents(first.id).length, 1);
+
+		// Same listing, different purpose or platform, is a new draft.
+		const viewing = ledger.prepare({ ...DRAFT, purpose: 'viewing', messageText: 'Bitte um einen Besichtigungstermin.' });
+		assert.equal(viewing.duplicate, false);
+		assert.notEqual(viewing.request.id, first.id);
+		const wg = ledger.prepare({ ...DRAFT, platform: 'wg-gesucht', listingId: '14491385', listingUrl: 'https://www.wg-gesucht.de/wg-zimmer-in-Karlsruhe-Weststadt.14491385.html' });
+		assert.equal(wg.duplicate, false);
+		assert.equal(ledger.list().length, 3);
+	});
+});
+
+test('approval checks hash, listing and approval reference reuse', () => {
+	withLedger((ledger) => {
+		const first = ledger.prepare(DRAFT).request;
+		const second = ledger.prepare({ ...DRAFT, listingId: '222' }).request;
+
+		expectCode(() => ledger.approve(first.id, { ...APPROVAL, messageSha256: sha256Hex('other text') }), 'approval_mismatch');
+		assert.equal(ledger.get(first.id)?.state, 'prepared');
+		expectCode(() => ledger.approve(first.id, { ...APPROVAL, listingId: '222' }), 'approval_mismatch');
+		assert.equal(ledger.get(first.id)?.state, 'prepared');
+		expectCode(() => ledger.approve(first.id, { ...APPROVAL, messageSha256: 'not-a-hash' }), 'validation_error');
+		expectCode(() => ledger.approve(first.id, { ...APPROVAL, approvalRef: '   ' }), 'validation_error');
+		expectCode(() => ledger.approve(first.id, { ...APPROVAL, approver: '' }), 'validation_error');
+		expectCode(() => ledger.approve('missing-id', APPROVAL), 'not_found');
+
+		const approved = ledger.approve(first.id, { ...APPROVAL, listingId: '3607062728' });
+		assert.equal(approved.state, 'approved');
+		assert.equal(approved.approval_ref, 'msg-52');
+
+		// The same approval reference cannot approve another draft.
+		expectCode(() => ledger.approve(second.id, APPROVAL), 'approval_ref_reused');
+		assert.equal(ledger.get(second.id)?.state, 'prepared');
+		assert.equal(ledger.get(second.id)?.approval_ref, null);
+	});
+});
+
+test('beginSend needs the bound approval and sent_unverified blocks retry', () => {
+	withLedger((ledger) => {
+		const id = ledger.prepare(DRAFT).request.id;
+		expectCode(() => ledger.beginSend(id), 'invalid_transition');
+		ledger.approve(id, APPROVAL);
+		expectCode(() => ledger.beginSend(id, { approvalRef: 'another-ref' }), 'approval_mismatch');
+		assert.equal(ledger.get(id)?.state, 'approved');
+
+		const sending = ledger.beginSend(id, { approvalRef: 'msg-52' });
+		assert.equal(sending.state, 'sending');
+		const unverified = ledger.markSentUnverified(id, { reason: 'click sent, not found in thread' });
+		assert.equal(unverified.state, 'sent_unverified');
+		assert.equal(unverified.last_error, 'click sent, not found in thread');
+		expectCode(() => ledger.beginSend(id), 'invalid_transition');
+		assert.equal(ledger.get(id)?.state, 'sent_unverified');
+
+		const other = ledger.prepare({ ...DRAFT, listingId: '333' }).request.id;
+		ledger.approve(other, { ...APPROVAL, approvalRef: 'msg-54' });
+		ledger.beginSend(other);
+		const failed = ledger.markFailed(other, { reason: 'page never opened' });
+		assert.equal(failed.state, 'failed');
+		assert.equal(failed.sent_at, null);
+	});
+});
+
+test('audit_events is append-only and human checks are recorded without a state change', () => {
+	withLedger((ledger, dir) => {
+		const id = ledger.prepare(DRAFT).request.id;
+		const event = ledger.recordHumanCheck(id, {
+			blockedUrl: 'https://www.wg-gesucht.de/cuba.html?page=/wg-zimmer-in-Karlsruhe-Weststadt.14491385.html',
+			pageTitle: 'Überprüfung',
+			reason: 'recaptcha page',
+			actor: 'freebuff-27',
+			metadata: { csrfToken: 'TOPSECRET-CSRF', cookie: 'TOPSECRET-COOKIE', attempt: 1 }
+		});
+		assert.equal(event.event, 'human_check');
+		assert.equal(event.previous_state, 'prepared');
+		assert.equal(event.new_state, 'prepared');
+		const metadata = JSON.parse(event.metadata) as Record<string, unknown>;
+		assert.equal(metadata.pageTitle, 'Überprüfung');
+		assert.equal(metadata.attempt, 1);
+		assert.equal('csrfToken' in metadata, false);
+		assert.equal('cookie' in metadata, false);
+		assert.equal(ledger.get(id)?.state, 'prepared');
+		assert.equal(ledger.auditEvents(id).length, 2);
+
+		// Direct UPDATE and DELETE on the audit table fail via triggers.
+		const raw = new DatabaseSync(ledger.dbPath);
+		try {
+			assert.throws(() => raw.exec("UPDATE audit_events SET event = 'hacked'"), /append-only/);
+			assert.throws(() => raw.exec('DELETE FROM audit_events'), /append-only/);
+		} finally {
+			raw.close();
+		}
+		assert.equal(ledger.auditEvents(id).length, 2);
+		assert.equal(ledger.auditEvents(id)[1].event, 'human_check');
+		assert.equal(readFileSync(join(dir, 'ledger.sqlite')).includes(Buffer.from('TOPSECRET')), false);
+	});
+});
+
+test('state persists across closing and reopening the database', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'housing-reopen-'));
+	try {
+		const first = new HousingLedger({ stateDir: dir });
+		const id = preparedApproved(first);
+		first.recordHumanCheck(id, { blockedUrl: 'https://example.org/check', pageTitle: 'Check' });
+		first.close();
+
+		const second = new HousingLedger({ stateDir: dir });
+		try {
+			const record = second.get(id);
+			assert.ok(record);
+			assert.equal(record.state, 'approved');
+			assert.equal(record.approval_ref, 'msg-52');
+			assert.equal(record.message_sha256, MESSAGE_HASH);
+			assert.equal(second.auditEvents(id).length, 3);
+			assert.equal(second.list({ state: 'approved' }).length, 1);
+			const sending = second.beginSend(id);
+			assert.equal(sending.state, 'sending');
+			second.close();
+
+			const third = new HousingLedger({ stateDir: dir });
+			try {
+				assert.equal(third.get(id)?.state, 'sending');
+			} finally {
+				third.close();
+			}
+		} catch (error) {
+			second.close();
+			throw error;
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test('state directory and database permissions are private and secrets are not stored', () => {
+	withLedger((ledger, dir) => {
+		assert.equal(statSync(dir).mode & 0o777, 0o700);
+		assert.equal(statSync(ledger.dbPath).mode & 0o777, 0o600);
+		const id = ledger.prepare(DRAFT).request.id;
+		ledger.recordHumanCheck(id, {
+			blockedUrl: 'https://example.org/check',
+			pageTitle: 'Check',
+			metadata: { password: 'TOPSECRET-PW', sessionToken: 'TOPSECRET-TOKEN', csrf: 'TOPSECRET-CSRF' }
+		});
+		const bytes = readFileSync(ledger.dbPath);
+		for (const secret of ['TOPSECRET-PW', 'TOPSECRET-TOKEN', 'TOPSECRET-CSRF']) {
+			assert.equal(bytes.includes(Buffer.from(secret)), false, `${secret} was written to the database`);
+		}
+	});
+	assert.deepEqual(sanitizeMetadata({ cookie: 'a', nested: { authorization: 'b', ok: 2 }, list: [{ token: 'c', ok: 1 }] }), {
+		nested: { ok: 2 },
+		list: [{ ok: 1 }]
+	});
+	const long = sanitizeMetadata('x'.repeat(600)) as string;
+	assert.ok(long.length <= 501 && long.endsWith('…'));
+});
+
+test('prepare validation rejects bad input without creating rows', () => {
+	withLedger((ledger) => {
+		expectCode(() => ledger.prepare({ ...DRAFT, platform: 'unknown-site' }), 'validation_error');
+		expectCode(() => ledger.prepare({ ...DRAFT, purpose: 'spam' }), 'validation_error');
+		expectCode(() => ledger.prepare({ ...DRAFT, listingUrl: 'ftp://example.org/x' }), 'validation_error');
+		expectCode(() => ledger.prepare({ ...DRAFT, listingUrl: 'not a url' }), 'validation_error');
+		expectCode(() => ledger.prepare({ ...DRAFT, listingId: 'bad id/with space' }), 'validation_error');
+		expectCode(() => ledger.prepare({ ...DRAFT, recipientName: '   ' }), 'validation_error');
+		expectCode(() => ledger.prepare({ ...DRAFT, messageText: '' }), 'validation_error');
+		expectCode(() => ledger.prepare({ ...DRAFT, messageText: 'a\u0000b' }), 'validation_error');
+		expectCode(() => ledger.list({ state: 'nope' }), 'validation_error');
+		assert.equal(ledger.list().length, 0);
+		assert.equal(ledger.get('missing'), null);
+	});
+});
+
+// Keep the compiler honest about the state list used above.
+const _states: readonly RequestState[] = REQUEST_STATES;
+void _states;
