@@ -12,8 +12,19 @@
 // step performed by the agent; see the housing-toolset skill. This module
 // owns the decision logic, which is pure and testable.
 
-/** Provider prefix of the hour-costing DeepSeek models. */
+/** Provider prefix of the hour-costing DeepSeek models (catalog slug form). */
 export const EXCLUDED_MODEL_PREFIX = 'deepseek/';
+
+/**
+ * Compiled catalog keys of the three hour-costing DeepSeek models in the live
+ * Freebuff catalog. The live API returns these `m-...` keys, not provider slugs,
+ * so checking only the prefix would let all three through.
+ */
+export const EXCLUDED_MODEL_IDS: readonly string[] = [
+	'm-096e75164d', // DeepSeek V4.1 Flash Fast
+	'm-8db1ccbba6', // DeepSeek V4.1 Flash
+	'm-61c26317cc', // DeepSeek V4.1 Flash Efficient
+];
 
 /** Minimum number of distinct models the filter step requires. */
 export const DEFAULT_MIN_FILTER_MODELS = 2;
@@ -59,7 +70,9 @@ export interface AutoSelectOptions {
  * hours (the three DeepSeek variants).
  */
 export function isExcludedModel(modelId: string): boolean {
-	return modelId.startsWith(EXCLUDED_MODEL_PREFIX);
+	if (EXCLUDED_MODEL_IDS.includes(modelId)) return true;
+	// Covers provider-slug keys (`deepseek/...`) and display names.
+	return /deepseek/i.test(modelId);
 }
 
 /**

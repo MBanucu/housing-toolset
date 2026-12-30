@@ -178,3 +178,16 @@ test('autoSelectFilterModels de-duplicates skipped models across rounds', async 
 	assert.equal(flintEntries.length, 1);
 	assert.equal(result.enough, false);
 });
+
+test('live compiled catalog ids of the three DeepSeek models are excluded too', () => {
+	assert.equal(isExcludedModel('m-096e75164d'), true);
+	assert.equal(isExcludedModel('m-8db1ccbba6'), true);
+	assert.equal(isExcludedModel('m-61c26317cc'), true);
+	assert.equal(isExcludedModel('DeepSeek V4.1 Flash'), true);
+	assert.equal(isExcludedModel('m-02244092cb'), false); // Glyph Cluster
+	assert.equal(isExcludedModel('m-9877f4d3ee'), false); // Beam 1.0
+	assert.deepEqual(
+		candidateModels(['m-096e75164d', 'm-02244092cb', 'm-61c26317cc', 'm-9877f4d3ee']),
+		['m-02244092cb', 'm-9877f4d3ee'],
+	);
+});

@@ -20,9 +20,15 @@ const DEFAULT_BASE_URL = 'https://www.kleinanzeigen.de';
 
 interface JsonLdImage {
   title?: unknown;
+  name?: unknown;
   description?: unknown;
   contentUrl?: unknown;
   creditText?: unknown;
+}
+
+function jsonLdTitle(ld: JsonLdImage | null): string | null {
+  if (!ld) return null;
+  return asText(ld.title) ?? asText(ld.name);
 }
 
 function asText(value: unknown): string | null {
@@ -37,6 +43,14 @@ function parseLocation(text: string): ListingLocation | null {
   // "Karlsruhe Waldstadt" -> city Karlsruhe, keep the full text as label.
   const city = cityText.toLowerCase().startsWith('karlsruhe') ? 'Karlsruhe' : cityText;
   return { text: `${postcode} ${cityText}`, postcode, city };
+}
+
+/** Live search cards show only a place label (usually without postcode). */
+function parseLocationLabel(label: string | null): ListingLocation | null {
+  const text = (label ?? '').replace(/\s+/g, ' ').trim();
+  if (!text) return null;
+  const city = text.toLowerCase().startsWith('karlsruhe') ? 'Karlsruhe' : text.split(/[\s,-]/)[0];
+  return { text, postcode: null, city: city || text };
 }
 
 function parseSellerType(text: string): SellerType {
@@ -55,7 +69,7 @@ function extractJsonLdImage(html: string): JsonLdImage | null {
   for (const block of parseJsonLdBlocks(html)) {
     if (block && typeof block === 'object') {
       const candidate = block as JsonLdImage;
-      if (typeof candidate.contentUrl === 'string' && typeof candidate.title === 'string') {
+      if (typeof candidate.contentUrl === 'string' && (typeof candidate.title === 'string' || typeof candidate.name === 'string')) {
         return candidate;
       }
     }
@@ -72,26 +86,41 @@ export function parseSearchHtml(html: string, options: ParseSearchOptions = {}):
   const pageTitle = extractPageTitle(html);
   const cards: SearchCard[] = [];
 
-  const articleRe = /<article\b([^>]*)>([\s\S]*?)<\/article>/gi;
+  // Fixture markup uses <article>; the live 2026-12 search page uses
+  // <li class="j-adlistitem" data-adid=...> cards. Both are supported.
+  const cardRe = /<(article|li)\b([^>]*\bdata-adid="[^"]+"[^>]*)>([\s\S]*?)<\/\1>/gi;
   let article: RegExpExecArray | null;
-  while ((article = articleRe.exec(html)) !== null) {
-    const tag = `<article ${article[1]}>`;
-    const body = article[2];
+  while ((article = cardRe.exec(html)) !== null) {
+    const tag = `<${article[1]} ${article[2]}>`;
+    const body = article[3];
     const adId = parseAttribute(tag, 'data-adid');
-    const href = parseAttribute(tag, 'data-href');
+    let href = parseAttribute(tag, 'data-href');
+    if (!href) {
+      const anchor = body.match(/<a\b[^>]*href="([^"]*\/s-anzeige\/[^"]*)"/i);
+      href = anchor ? decodeEntities(anchor[1]) : null;
+    }
     if (!adId || !href) continue;
 
     const ld = extractJsonLdImage(body);
     const text = stripTags(body);
+    const locLabelMatch = body.match(/class="[^"]*adlist--item--info--location[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+    const location = parseLocation(text) ?? parseLocationLabel(locLabelMatch ? stripTags(locLabelMatch[1]) : null);
     const sizeMatch = text.match(/(\d+(?:[.,]\d+)?)\s*m²(?:\s*·\s*(\d+)\s*Zi\.?)?/);
-    const priceMatch = text.match(/(\d[\d.]*)\s*€/);
+    const priceBlockMatch = body.match(/class="[^"]*adlist--item--price[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+    const priceSource = priceBlockMatch ? stripTags(priceBlockMatch[1]) : text;
+    const priceMatch = priceSource.match(/(\d[\d.]*)\s*€/);
+    const titleBlockMatch = body.match(/<strong[^>]*class="[^"]*adlist--item--boldtitle[^"]*"[^>]*>([\s\S]*?)<\/strong>/i);
+    const title = asText(ld?.title) ?? asText(ld?.name)
+      ?? (titleBlockMatch ? decodeEntities(stripTags(titleBlockMatch[1])).trim() || null : null);
+    const descBlockMatch = body.match(/<div[^>]*class="[^"]*long-description[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
 
     cards.push({
       adId,
       url: resolveKleinanzeigenUrl(href, baseUrl),
-      title: asText(ld?.title),
-      shortDescription: asText(ld?.description),
-      location: parseLocation(text),
+      title,
+      shortDescription: asText(ld?.description)
+        ?? (descBlockMatch ? decodeEntities(stripTags(descBlockMatch[1])).trim() || null : null),
+      location,
       sizeSqm: sizeMatch ? parseGermanAmount(sizeMatch[1]) : null,
       rooms: sizeMatch && sizeMatch[2] ? Number(sizeMatch[2]) : null,
       priceText: priceMatch ? `${priceMatch[1]} €` : null,
