@@ -6,6 +6,21 @@ Tools for Michael's housing search and Jobcenter paperwork support: read Karlsru
 
 Building the toolset from the seven issues decided in poll #56. The guarded send path is not ready for live messages until it has been reviewed and verified.
 
+## Kleinanzeigen read adapter (issue 3)
+
+`src/platforms/kleinanzeigen/` is read-only. It parses saved public HTML into JSON and does no network, browser, login or send work.
+
+- `parseSearchHtml(html, options?)` — returns the ad cards of a public search page (`adId`, canonical URL, title, short description, location, size, rooms, price, seller type, image) and the next-page URL.
+- `parseListingHtml(html)` — returns one listing: `adId`, poster type, title, description, poster name, location, rent figures and deposit when parseable from the text, and the state flags `isLoggedIn`, `hasLoginGate`, `hasContactForm`, `hasCsrfMeta`. It never returns a CSRF token value.
+- `parseListingUrl` / `canonicalizeListingUrl` / `extractAdId` — accept only `kleinanzeigen.de` hosts and `/s-anzeige/<slug>/<id>-<cat>-<loc>` paths; reject other hosts.
+- `classifyKarlsruheLocation` — returns `karlsruhe_city`, `outside` or `unknown`. It rejects Pfinztal, Ettlingen, Rheinstetten, Stutensee and other towns, rejects a postcode outside 76131-76229, and treats a bare postcode without city evidence as `unknown`.
+
+Rules kept from the findings:
+
+- Kleinanzeigen has no public API. `robots.txt` disallows `/messages/`, `/m-nachrichten.html` and `/m-einloggen*`.
+- Internal page endpoints (`/s-anbieter-kontaktieren.json`, `gateway.kleinanzeigen.de/...`, `/api/v1/public/...`) are not a contract. Do not call them directly. The later guarded send (issue 4) uses the logged-in browser's own contact form through the worker.
+- Tests run offline against `fixtures/kleinanzeigen/` and synthetic HTML. No network, browser or account is used.
+
 ## Safety rules
 
 - Search and read listings freely.
