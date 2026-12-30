@@ -8,6 +8,14 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { HousingToolsetError } from './errors.ts';
 import {
+	boundedWorkerErrorForAudit,
+	isPinnedLegacyPreClickRecovery,
+	parseStrictContactClickProof,
+	parseWorkerErrorCommand,
+	validateWorkerLogEvidence,
+	workerErrorMatchesStored
+} from './pre-send-recovery.ts';
+import {
 	ALLOWED_PLATFORMS,
 	ALLOWED_PURPOSES,
 	REQUEST_STATES,
@@ -126,6 +134,19 @@ function requireText(value: unknown, field: string, maxLength = MAX_SHORT_FIELD)
 	if (text.length > maxLength) throw validationError(`${field} is too long (max ${maxLength})`, { field });
 	// Control characters would break CLI output, logs and audit JSON.
 	if (/[\u0000-\u001f\u007f]/.test(text)) throw validationError(`${field} contains control characters`, { field });
+	return text;
+}
+
+// Proof text may contain newlines (real worker errors have a `Page:` line),
+// but not NUL or other control bytes that could corrupt logs or audit JSON.
+function requireProofText(value: unknown, field: string, maxLength: number): string {
+	if (typeof value !== 'string') throw validationError(`${field} must be a string`, { field });
+	const text = value.replace(/\r\n?/g, '\n').trim();
+	if (!text) throw validationError(`${field} must not be empty`, { field });
+	if (text.length > maxLength) throw validationError(`${field} is too long (max ${maxLength})`, { field });
+	if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text)) {
+		throw validationError(`${field} contains control characters`, { field });
+	}
 	return text;
 }
 
@@ -585,6 +606,239 @@ export class HousingLedger {
 				fields: { last_error: reason },
 				metadata: { reason }
 			});
+		});
+	}
+
+	// Narrow, audited recovery for a draft that became sent_unverified because
+	// the single send batch failed before any click, fill or submit. This is the
+	// only way out of sent_unverified; normal transitions and beginSend stay
+	// blocked. The caller must pass the actual bounded worker error and the raw
+	// worker log lines. The proof is validated against the send_error metadata
+	// when the adapter recorded it (preSendProof === false always rejects), and
+	// legacy failures without recorded proof are accepted only when the worker
+	// error itself is a Playwright strict-mode ambiguity error for the
+	// contact-link click. The worker log must show one owned tab opened and
+	// closed inside the send_started..sent_unverified audit window, with no
+	// human check and no operation_complete. Both the worker error and the log
+	// evidence are written into the recovered_pre_send audit row.
+	recoverPreSendFailure(
+		id: string,
+		input: {
+			workerError: string;
+			workerLogLines: string[];
+			reason: string;
+			actor?: string;
+			recoveryRef?: string;
+		}
+	): RequestRecord {
+		const workerError = requireProofText(input.workerError, 'workerError', 2_000);
+		const reason = requireText(input.reason, 'reason', 1_000);
+		const recoveryRef = input.recoveryRef === undefined ? null : requireText(input.recoveryRef, 'recoveryRef', 200);
+		if (!Array.isArray(input.workerLogLines)) {
+			throw validationError('workerLogLines must be an array of log lines', { field: 'workerLogLines' });
+		}
+		return this.transaction(() => {
+			const record = this.requireRow(id);
+			if (record.state !== 'sent_unverified') {
+				throw new HousingToolsetError(
+					'invalid_transition',
+					`recoverPreSendFailure requires state sent_unverified (current ${record.state})`,
+					{ from: record.state, to: 'approved' }
+				);
+			}
+			if (!record.approval_ref || !record.approver || !record.approved_at) {
+				throw new HousingToolsetError('approval_mismatch', 'only an approved draft with a complete approval binding can be recovered', {
+					id: record.id,
+					state: record.state
+				});
+			}
+			if (sha256Hex(record.message_text) !== record.message_sha256) {
+				throw new HousingToolsetError('approval_mismatch', 'stored message text no longer matches the approved hash', {
+					id: record.id
+				});
+			}
+			if (
+				record.sent_at !== null ||
+				record.verified_at !== null ||
+				record.verified_thread_url !== null ||
+				record.conversation_id !== null ||
+				record.platform_message_id !== null
+			) {
+				throw new HousingToolsetError(
+					'invalid_transition',
+					'recovery refused: the draft already has send or verification fields',
+					{
+						sentAt: record.sent_at,
+						verifiedAt: record.verified_at,
+						conversationId: record.conversation_id,
+						platformMessageId: record.platform_message_id
+					}
+				);
+			}
+			const audit = this.auditEvents(record.id);
+			let sendStartedIndex = -1;
+			for (let i = audit.length - 1; i >= 0; i--) {
+				if (audit[i].event === 'send_started') {
+					sendStartedIndex = i;
+					break;
+				}
+			}
+			if (sendStartedIndex < 0) {
+				throw new HousingToolsetError('invalid_transition', 'recovery refused: no send_started audit row', {
+					id: record.id
+				});
+			}
+			const tail = audit.slice(sendStartedIndex);
+			if (
+				tail.length !== 3 ||
+				tail[0].event !== 'send_started' ||
+				tail[1].event !== 'send_error' ||
+				tail[2].event !== 'sent_unverified' ||
+				tail[0].previous_state !== 'approved' ||
+				tail[0].new_state !== 'sending' ||
+				tail[1].previous_state !== 'sending' ||
+				tail[1].new_state !== 'sending' ||
+				tail[2].previous_state !== 'sending' ||
+				tail[2].new_state !== 'sent_unverified'
+			) {
+				throw new HousingToolsetError(
+					'invalid_transition',
+					'recovery refused: audit does not show one failed send batch without a click, sent or verified event',
+					{ events: tail.map((event) => event.event) }
+				);
+			}
+			const senderActor = tail[1].actor ?? tail[0].actor;
+			if (!senderActor) {
+				throw validationError('recovery needs the worker agent from the send audit rows', {
+					field: 'actor'
+				});
+			}
+			let sendErrorMeta: Record<string, unknown> = {};
+			try {
+				const parsed = JSON.parse(tail[1].metadata);
+				if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) sendErrorMeta = parsed;
+			} catch {
+				throw validationError('send_error audit metadata is not valid JSON', {});
+			}
+			if (sendErrorMeta.stage !== 'send_batch') {
+				throw new HousingToolsetError('invalid_transition', 'recovery refused: the failure is not a send_batch error', {
+					stage: sendErrorMeta.stage ?? null
+				});
+			}
+			const hasStoredProof = Object.prototype.hasOwnProperty.call(sendErrorMeta, 'preSendProof');
+			let proof: Record<string, unknown>;
+			if (hasStoredProof) {
+				if (sendErrorMeta.preSendProof !== true) {
+					throw new HousingToolsetError(
+						'invalid_transition',
+						'recovery refused: the recorded send failure did not prove a stop before any click, fill or submit',
+						{ failureStage: sendErrorMeta.failureStage ?? null }
+					);
+				}
+				if (
+					typeof sendErrorMeta.workerError === 'string' &&
+					sendErrorMeta.workerError.trim() !== '' &&
+					!workerErrorMatchesStored(workerError, sendErrorMeta.workerError)
+				) {
+					throw validationError('worker error does not match the recorded send_error metadata', {});
+				}
+				const stage = sendErrorMeta.failureStage;
+				if (stage === 'contact_click_not_executed') {
+					if (sendErrorMeta.failedCommandIndex !== 2 || sendErrorMeta.failedCommandKind !== 'click') {
+						throw new HousingToolsetError('invalid_transition', 'recovery refused: recorded failure is not the contact-link click', {
+							failedCommandIndex: sendErrorMeta.failedCommandIndex ?? null,
+							failedCommandKind: sendErrorMeta.failedCommandKind ?? null
+						});
+					}
+					const parsedProof = parseStrictContactClickProof(workerError);
+					if (!parsedProof) {
+						throw validationError('worker error does not prove the contact-link click was rejected before execution', {});
+					}
+					proof = { ...parsedProof, failedCommandIndex: 2, failureStage: stage };
+				} else if (stage === 'before_contact_click') {
+					const index = sendErrorMeta.failedCommandIndex;
+					if (index !== 0 && index !== 1) {
+						throw new HousingToolsetError('invalid_transition', 'recovery refused: recorded failure is not before the contact click', {
+							failedCommandIndex: index ?? null
+						});
+					}
+					const parsedCommand = parseWorkerErrorCommand(workerError);
+					const expectedKind = index === 0 ? 'goto' : 'eval';
+					if (!parsedCommand || parsedCommand.kind !== expectedKind) {
+						throw validationError('worker error does not show the recorded pre-click failed command', {
+							expectedKind,
+							actualKind: parsedCommand?.kind ?? null
+						});
+					}
+					proof = {
+						kind: 'before_contact_click',
+						failedCommandIndex: index,
+						failedCommandKind: expectedKind,
+						failedCommand: parsedCommand.command,
+						workerStep: parsedCommand.step,
+						clickExecuted: false,
+						fillOrSubmitExecuted: false
+					};
+				} else {
+					throw new HousingToolsetError('invalid_transition', 'recovery refused: recorded failure stage is not a pre-click stop', {
+						failureStage: stage ?? null
+					});
+				}
+			} else {
+				// Rows without stored proof predate send_error metadata. The legacy
+				// fallback is pinned to the single approved pre-click record (draft id
+				// plus send_started timestamp) so another legacy row, for example one
+				// that failed after a real send attempt, can never be reopened by
+				// typing a strict-click error text.
+				if (!isPinnedLegacyPreClickRecovery(record.id, tail[0].created_at)) {
+					throw new HousingToolsetError(
+						'invalid_transition',
+						'recovery refused: legacy recovery is pinned to the one approved pre-click record (draft id and send_started timestamp)',
+						{ requestId: record.id, sendStartedAt: tail[0].created_at }
+					);
+				}
+				const parsedProof = parseStrictContactClickProof(workerError);
+				if (!parsedProof) {
+					throw validationError('worker error does not prove the contact-link click was rejected before execution', {});
+				}
+				proof = { ...parsedProof, failedCommandIndex: 2, failureStage: 'contact_click_not_executed' };
+			}
+			const logEvidence = validateWorkerLogEvidence({
+				rawLines: input.workerLogLines,
+				expectedAgent: senderActor,
+				startedAt: tail[0].created_at,
+				endedAt: tail[2].created_at
+			});
+			const metadata = {
+				reason,
+				recoveryRef,
+				proof,
+				workerError: boundedWorkerErrorForAudit(workerError),
+				workerLogEvidence: logEvidence,
+				auditEvidence: {
+					sendStartedAt: tail[0].created_at,
+					sendErrorAt: tail[1].created_at,
+					sentUnverifiedAt: tail[2].created_at,
+					sentAt: record.sent_at,
+					verifiedAt: record.verified_at,
+					conversationId: record.conversation_id,
+					platformMessageId: record.platform_message_id
+				}
+			};
+			const now = this.now();
+			this.db
+				.prepare("UPDATE requests SET state = 'approved', last_error = NULL, updated_at = ? WHERE id = ? AND state = 'sent_unverified'")
+				.run(now, record.id);
+			this.appendAudit({
+				requestId: record.id,
+				previousState: 'sent_unverified',
+				newState: 'approved',
+				event: 'recovered_pre_send',
+				actor: input.actor ?? null,
+				reason,
+				metadata
+			});
+			return this.requireRow(record.id);
 		});
 	}
 

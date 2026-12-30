@@ -99,6 +99,10 @@ function usage(): string {
 		'  correct-recipient <id> --recipient <name> [--reason <text>] [--actor <name>]',
 		'          correct the recipient of an unsent approved draft (also failed -> approved);',
 		'          message text, hash and approval stay unchanged',
+		'  recover-pre-send <id> --worker-error <text> --worker-log-file <path> --reason <text>',
+		'          [--actor <name>] [--recovery-ref <ref>]',
+		'          narrow audited recovery of sent_unverified -> approved only when the worker error',
+		'          and worker log prove the batch stopped before any click, fill or submit',
 		'  send <id>                      placeholder; validates the request and exits non-zero',
 		'  send-live <id> --agent <name>  explicit live send: one guarded worker batch in one tab;',
 		'          [--approval-ref <ref>] [--actor <name>]',
@@ -285,6 +289,34 @@ async function run(argv: string[]): Promise<number> {
 				if (wantsJson) printJson({ ok: true, request: record });
 				else {
 					process.stdout.write(`recipient corrected ${record.id} (${record.recipient_name})\n`);
+					printRequest(record);
+				}
+				return EXIT_CODES.ok;
+			}
+			case 'recover-pre-send': {
+				const parsed = parse(['worker-error', 'worker-log-file', 'reason', 'actor', 'recovery-ref']);
+				if (parsed.positionals.length !== 1) {
+					throw new HousingToolsetError('validation_error', 'recover-pre-send needs exactly one request id');
+				}
+				const workerError = requireFlag(parsed.flags, 'worker-error');
+				const logFile = requireFlag(parsed.flags, 'worker-log-file');
+				const reason = requireFlag(parsed.flags, 'reason');
+				let logText: string;
+				try {
+					logText = readFileSync(logFile, 'utf8');
+				} catch {
+					throw new HousingToolsetError('validation_error', 'could not read worker log file', { path: logFile });
+				}
+				const record = open().recoverPreSendFailure(parsed.positionals[0], {
+					workerError,
+					workerLogLines: logText.split(/\r?\n/),
+					reason,
+					actor: stringFlag(parsed.flags, 'actor'),
+					recoveryRef: stringFlag(parsed.flags, 'recovery-ref')
+				});
+				if (wantsJson) printJson({ ok: true, request: record });
+				else {
+					process.stdout.write(`recovered ${record.id} to ${record.state}\n`);
 					printRequest(record);
 				}
 				return EXIT_CODES.ok;

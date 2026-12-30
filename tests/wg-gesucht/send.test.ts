@@ -33,6 +33,7 @@ import {
 	buildOpenThreadCommand,
 	buildPreSendGuardCommand,
 	buildSendCommands,
+	classifySendBatchFailure,
 	isLoginGateFailure,
 	runGuardedSend,
 	type PageReadResult,
@@ -66,14 +67,15 @@ const MESSAGE_ID = '900000042';
 
 function loggedInListing(html = LISTING_FIXTURE): string {
 	let out = html.replace("var logged_in = '';", "var logged_in = '12345';");
+	// Logged in: the real page drops auth_required from all three duplicate links
+	// and shows the poster name in the visible user profile box and sticky clone.
+	out = out.replaceAll(' auth_required"', '"');
 	out = out.replace(
-		' class="wgg-btn wgg-btn-primary wgg-btn-sm wgg-btn-xs-block wgg-btn-sm-block wgg-btn-md-block wgg-btn-lg-block auth_required"',
-		' class="wgg-btn wgg-btn-primary wgg-btn-sm wgg-btn-xs-block wgg-btn-sm-block wgg-btn-md-block wgg-btn-lg-block"'
+		'<p class="mb0">Private:r Nutzer:in</p>',
+		`<div class="user-name">${RECIPIENT}</div><p class="mb0">${RECIPIENT}</p>`
 	);
-	out = out.replace(
-		'<br>\n              Private:r Nutzer:in',
-		`<meta name="csrf-token" content="${SECRET_SENTINEL}">\n              <div class="user-name">${RECIPIENT}</div>\n              <br>\n              Private:r Nutzer:in`
-	);
+	out = out.replace('<b>Private:r Nutzer:in</b>', `<b>${RECIPIENT}</b>`);
+	out = out.replace('<head>', `<head>\n  <meta name="csrf-token" content="${SECRET_SENTINEL}">`);
 	return out;
 }
 
@@ -971,10 +973,32 @@ test('messages parser matches checked thread markup and exact approved text', ()
 	assert.equal(verifyThreadPayload(payload({ messages: [] }), input).reason, 'message_text_not_found');
 });
 
-test('contact selectors and send commands match the checked WG-Gesucht markup', () => {
-	// The listing fixture carries the real "Nachricht senden" anchor (wgg-btn-primary,
-	// href /nachricht-senden/<slug>.<id>.html) that CONTACT_LINK_SELECTOR targets.
-	assert.equal(CONTACT_LINK_SELECTOR, "a.wgg-btn-primary[href*='nachricht-senden']");
+test('contact selectors scope to the unique visible link and the fixture mirrors the three duplicate links', () => {
+	// The real listing has three matching "Nachricht senden" anchors: hidden
+	// modal, visible #utilities_rhs, hidden .contact_box_sticky. Playwright
+	// strict mode needs one target, so the click selector is scoped and the
+	// guard also requires exactly one visible match.
+	assert.equal(CONTACT_LINK_SELECTOR, "#utilities_rhs a.wgg-btn-primary[href*='nachricht-senden']");
+	const anchors = LISTING_FIXTURE.match(/<a\b[^>]*href="[^"]*nachricht-senden[^"]*"[^>]*>/g) ?? [];
+	assert.equal(anchors.length, 3);
+	assert.equal(anchors.filter((tag) => /\bauth_required\b/.test(tag)).length, 3);
+	const rhsStart = LISTING_FIXTURE.indexOf('<div id="utilities_rhs"');
+	const modalStart = LISTING_FIXTURE.indexOf('id="ad_detail_contact_sticky_modal"');
+	const stickyStart = LISTING_FIXTURE.indexOf('class="hidden-xs hidden-sm display-none noprint contact_box_sticky"');
+	assert.ok(rhsStart > 0 && modalStart > rhsStart && stickyStart > modalStart);
+	const countHrefs = (chunk: string) => (chunk.match(/href="[^"]*nachricht-senden/g) ?? []).length;
+	assert.equal(countHrefs(LISTING_FIXTURE.slice(rhsStart, modalStart)), 1, 'one visible #utilities_rhs link');
+	assert.equal(countHrefs(LISTING_FIXTURE.slice(modalStart, stickyStart)), 1, 'one hidden modal link');
+	assert.equal(countHrefs(LISTING_FIXTURE.slice(stickyStart)), 1, 'one hidden sticky link');
+	assert.match(LISTING_FIXTURE, /<div class="hidden-xs hidden-sm display-none noprint contact_box_sticky">/);
+	assert.match(LISTING_FIXTURE, /<p class="mb0">Private:r Nutzer:in<\/p>/);
+	const guard = buildPreSendGuardCommand(RECIPIENT);
+	assert.ok(guard.includes('querySelectorAll'));
+	assert.ok(guard.includes('.length!==1'));
+	assert.ok(guard.includes('visible('));
+	assert.ok(guard.includes('#utilities_rhs'));
+	assert.ok(guard.includes('.rhs_contact_information .user_profile_info p.mb0'));
+	assert.ok(guard.includes(PRE_SEND_GUARD_MARKER));
 	assert.match(LISTING_FIXTURE, /class="[^"]*\bwgg-btn-primary\b[^"]*"[^>]*href="https:\/\/www\.wg-gesucht\.de\/nachricht-senden\/wg-zimmer-in-Karlsruhe-Weststadt\.14491385\.html"/);
 	assert.equal(MESSAGE_FIELD_SELECTOR, '#message_input');
 	assert.equal(SUBMIT_BUTTON_SELECTOR, '#messenger_form button[type=submit]');
@@ -1190,4 +1214,114 @@ test('fake daemon logged-out batch stops at the pre-click guard: one tab, login_
 		rmSync(dir, { recursive: true, force: true });
 		cleanupSandbox(sandbox);
 	}
+});
+
+test('fake daemon zero or multiple visible contact links stop at the pre-click guard before any click, fill or submit', async () => {
+	for (const mode of ['none', 'multiple'] as const) {
+		const sandbox = makeSandbox();
+		let proc: Awaited<ReturnType<typeof startWorker>> | null = null;
+		const dir = mkdtempSync(join(tmpdir(), 'housing-wg-send-daemon-'));
+		const ledger = new HousingLedger({ stateDir: join(dir, 'state') });
+		try {
+			proc = await startWorker(sandbox, {
+				FAKE_MCP_WG_CONTACT_LINK_MODE: mode,
+				FAKE_MCP_FAST_WAITS: '1'
+			});
+			const prepared = ledger.prepare(
+				{
+					platform: 'wg-gesucht',
+					listingUrl: LISTING_URL,
+					listingId: LISTING_ID,
+					recipientName: RECIPIENT,
+					purpose: 'mietangebot',
+					messageText: MESSAGE
+				},
+				{ actor: 'freebuff-27' }
+			);
+			const approved = ledger.approve(
+				prepared.request.id,
+				{ approvalRef: 'room-messages-3408-3434', approver: 'michael', messageSha256: prepared.request.message_sha256 },
+				{ actor: 'michael' }
+			);
+			const error = await expectError(
+				() =>
+					runGuardedSend(ledger, approved.id, {
+						agent: 'freebuff-27',
+						worker: createWorkerPort({ home: sandbox.home }),
+						pages: makePages({ status: 200, html: LISTING_FIXTURE }),
+						listingCheck: 'public'
+					}),
+				'login_required'
+			);
+			assert.equal(error.details.state, 'approved', mode);
+			assert.equal(ledger.get(approved.id)!.state, 'approved', mode);
+			const fake = readFakeState(sandbox);
+			assert.equal(fake.sentMessages.length, 0, mode);
+			assert.equal(fake.tabs.length, 0, mode);
+			const events = readLog(sandbox).map((entry) => entry.event);
+			assert.equal(events.filter((event) => event === 'tab_open').length, 1, mode);
+			assert.equal(events.filter((event) => event === 'tab_close').length, 1, mode);
+			assert.ok(!events.includes('form_open'), `${mode}: no contact click`);
+			assert.ok(!events.includes('form_fill'), `${mode}: no fill`);
+			assert.ok(!events.includes('form_submit_click'), `${mode}: no submit`);
+			const audit = ledger.auditEvents(approved.id).map((event) => event.event);
+			assert.deepEqual(audit, ['prepared', 'approved', 'send_started', 'login_required'], mode);
+		} finally {
+			await stopWorkerProc(proc);
+			ledger.close();
+			rmSync(dir, { recursive: true, force: true });
+			cleanupSandbox(sandbox);
+		}
+	}
+});
+
+test('classifySendBatchFailure records pre-click contact-link ambiguity separately from post-click failures', () => {
+	const commands = buildSendCommands(LISTING_URL, MESSAGE, RECIPIENT, LISTING_TITLE);
+	const strict = classifySendBatchFailure(
+		{
+			ok: false,
+			code: 'tool_error',
+			message:
+				`✗ step 1: click ${JSON.stringify(CONTACT_LINK_SELECTOR)} — ${CONTACT_LINK_SELECTOR} matched 3 elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)\n` +
+				`Page: ${LISTING_URL} — "12 m2 – Helles WG-Zimmer in der Weststadt"`
+		},
+		commands,
+		MESSAGE
+	);
+	assert.equal(strict.failedCommandIndex, 2);
+	assert.equal(strict.failedCommandKind, 'click');
+	assert.equal(strict.failureStage, 'contact_click_not_executed');
+	assert.equal(strict.preSendProof, true);
+	assert.match(strict.workerError, /matched 3 elements/);
+
+	// A guard eval failure is before the contact click too.
+	const guard = classifySendBatchFailure(
+		{ ok: false, code: 'tool_error', message: `✗ step 0: ${commands[1]} — ReferenceError: document is not defined` },
+		commands,
+		MESSAGE
+	);
+	assert.equal(guard.failedCommandIndex, 1);
+	assert.equal(guard.failedCommandKind, 'eval');
+	assert.equal(guard.failureStage, 'before_contact_click');
+	assert.equal(guard.preSendProof, true);
+
+	// A failure after the submit click (for example the open-thread eval) is never pre-send proof.
+	const post = classifySendBatchFailure(
+		{ ok: false, code: 'tool_error', message: `✗ step 8: ${commands[9]} — Error: POST_SEND_THREAD_NOT_FOUND` },
+		commands,
+		MESSAGE
+	);
+	assert.equal(post.failedCommandIndex, 9);
+	assert.equal(post.failureStage, 'after_contact_click');
+	assert.equal(post.preSendProof, false);
+
+	// Unknown/generic errors are not proof either.
+	const unknown = classifySendBatchFailure(
+		{ ok: false, code: 'tool_error', message: 'browser worker crashed' },
+		commands,
+		MESSAGE
+	);
+	assert.equal(unknown.failedCommandIndex, null);
+	assert.equal(unknown.failureStage, 'unknown');
+	assert.equal(unknown.preSendProof, false);
 });

@@ -57,7 +57,8 @@ const LIVE_MESSAGE_FIELD = "dialog[aria-modal=true] textarea";
 const LIVE_SUBMIT_BUTTON = "dialog[aria-modal=true] .flex.justify-end.mt-large button";
 const WG_LISTING_URL = "https://www.wg-gesucht.de/wg-zimmer-in-Karlsruhe-Weststadt.14491385.html";
 const WG_CONTACT_URL = "https://www.wg-gesucht.de/nachricht-senden/wg-zimmer-in-Karlsruhe-Weststadt.14491385.html";
-const WG_CONTACT_LINK_SELECTOR = "a.wgg-btn-primary[href*='nachricht-senden']";
+const WG_CONTACT_LINK_SELECTOR = "#utilities_rhs a.wgg-btn-primary[href*='nachricht-senden']";
+const WG_LEGACY_CONTACT_LINK_SELECTOR = "a.wgg-btn-primary[href*='nachricht-senden']";
 const WG_MESSAGE_FIELD = "#message_input";
 const WG_SUBMIT_BUTTON = "#messenger_form button[type=submit]";
 const WG_CONVERSATION_ID = "123450007";
@@ -226,9 +227,14 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
       if (!tab) throw new Error("no current tab for eval");
       if (line.includes("PRE_SEND_LOGIN_REQUIRED")) {
         if (line.includes("nachricht-senden")) {
-          // WG pre-click guard: the logged-in listing page must be open.
+          // WG pre-click guard: the logged-in listing page must be open, show
+          // exactly one visible contact link and show the approved recipient.
+          // FAKE_MCP_WG_CONTACT_LINK_MODE models zero ("none") or multiple
+          // ("multiple") visible links; the guard must stop before any click.
+          const linkMode = process.env.FAKE_MCP_WG_CONTACT_LINK_MODE ?? "one";
           if (
             LOGGED_OUT ||
+            linkMode !== "one" ||
             !tab.url.includes("wg-gesucht.de") ||
             tab.url.includes("/nachricht-senden/") ||
             tab.url.includes("/nachrichten.html")
@@ -329,7 +335,14 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
         continue;
       }
       if (selector === WG_CONTACT_LINK_SELECTOR) {
+        const linkMode = process.env.FAKE_MCP_WG_CONTACT_LINK_MODE ?? "one";
         if (LOGGED_OUT) throw new Error("contact link is behind a login gate");
+        if (linkMode === "multiple") {
+          throw new Error(
+            `${selector} matched 3 elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)`
+          );
+        }
+        if (linkMode === "none") throw new Error(`${selector} matched 0 elements`);
         tab.url = WG_CONTACT_URL;
         tab.title = "Nachricht senden an Jonas Huber WG-Zimmer in Karlsruhe-Weststadt :: WG-Gesucht.de";
         tab.contactOpen = true;
@@ -389,6 +402,13 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
         writeState(state);
         outputs.push(`clicked ${LIVE_SUBMIT_BUTTON}`);
         continue;
+      }
+      if (selector === WG_LEGACY_CONTACT_LINK_SELECTOR) {
+        // The old selector would match three links on the real listing; fake
+        // strict mode rejects it so tests cannot silently fall back to it.
+        throw new Error(
+          `${selector} matched 3 elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)`
+        );
       }
       throw new Error(`unknown click target: ${selector}`);
     }
