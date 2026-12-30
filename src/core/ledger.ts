@@ -7,7 +7,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { HousingToolsetError } from './errors.ts';
-import { PINNED_SENT_UNVERIFIED_CONFIRMATION } from './pinned-sent-unverified.ts';
+import { findPinnedSentUnverifiedConfirmation, PINNED_SENT_UNVERIFIED_CONFIRMATION } from './pinned-sent-unverified.ts';
 import { parseThreadVerificationPayload, verifyThreadPayload } from '../platforms/wg-gesucht/messages.ts';
 import {
 	WG_CONTACT_CLICK_COMMAND_INDEX,
@@ -891,7 +891,12 @@ export class HousingLedger {
 		id: string,
 		input: { rawProof: string; approvalRef: string; actor: string }
 	): RequestRecord {
-		const pin = PINNED_SENT_UNVERIFIED_CONFIRMATION;
+		const pin = findPinnedSentUnverifiedConfirmation(typeof id === 'string' ? id : '');
+		if (!pin) {
+			throw new HousingToolsetError('invalid_transition', 'confirmation refused: pinned to known sent_unverified records only', {
+				requestId: typeof id === 'string' ? id : null
+			});
+		}
 		if (typeof id !== 'string' || id.trim() !== pin.requestId) {
 			throw new HousingToolsetError('invalid_transition', 'confirmation refused: pinned to one sent_unverified record', {
 				requestId: typeof id === 'string' ? id : null
@@ -973,17 +978,14 @@ export class HousingLedger {
 					actual: sendStarted.created_at
 				});
 			}
+			const expectedTail = pin.auditTail;
 			if (
-				tail.length !== 3 ||
-				tail[0].event !== 'send_started' ||
-				tail[1].event !== 'send_error' ||
-				tail[2].event !== 'sent_unverified' ||
-				tail[0].previous_state !== 'approved' ||
-				tail[0].new_state !== 'sending' ||
-				tail[1].previous_state !== 'sending' ||
-				tail[1].new_state !== 'sending' ||
-				tail[2].previous_state !== 'sending' ||
-				tail[2].new_state !== 'sent_unverified'
+				tail.length !== expectedTail.length ||
+				expectedTail.some((entry, index) =>
+					tail[index].event !== entry.event ||
+					tail[index].previous_state !== entry.previousState ||
+					tail[index].new_state !== entry.newState
+				)
 			) {
 				throw new HousingToolsetError(
 					'invalid_transition',
