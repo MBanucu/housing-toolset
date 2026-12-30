@@ -34,7 +34,11 @@ export interface ProbeAdapterOptions {
 	timeoutMs?: number;
 }
 
-export type ModelProbe = (modelId: string) => Promise<{ available: boolean; reason?: string }>;
+export type ModelProbe = (modelId: string) => Promise<{
+	available: boolean;
+	reason?: string;
+	policyBlocked?: boolean;
+}>;
 
 function isPurchaseInUse(event: LifecycleEvent): boolean {
 	if (event.type === 'purchase_in_use') return true;
