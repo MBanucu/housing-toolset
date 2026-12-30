@@ -46,9 +46,22 @@ function readState(): FakeState {
 }
 
 // Offline model of the Kleinanzeigen contact form flow. The fake server never
-// touches the network: `click` and `type` only change the fake tab state.
+// touches the network: `click`, `fill` and `type` only change the fake tab
+// state. The command grammar mirrors the real @browsermcp/mcp daemon:
+//   click <target>                      (one argument; quote targets with spaces)
+//   fill <target> "<text>" [--submit]   (target and text are JSON-quoted)
+//   type "<text>"                       (text only, into the focused element)
 const SEND_MODE = process.env.FAKE_MCP_SEND_MODE ?? "ok";
 const LOGGED_OUT = process.env.FAKE_MCP_LOGGED_OUT === "1";
+const LIVE_MESSAGE_FIELD = "dialog[aria-modal=true] textarea";
+const LIVE_SUBMIT_BUTTON = "dialog[aria-modal=true] .flex.justify-end.mt-large button";
+
+function decodeCommandArg(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("\"")) return String(JSON.parse(trimmed));
+  if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) return trimmed.slice(1, -1);
+  return trimmed;
+}
 
 function pageText(tab: FakeTab, state: FakeState): string {
   if (tab.url.includes("/m-nachrichten.html")) {
@@ -207,25 +220,39 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
       continue;
     }
 
-    const typeMatch = /^type\s+(\S+)\s+(.+)$/i.exec(line);
-    if (typeMatch) {
-      const selector = typeMatch[1];
-      const value = JSON.parse(typeMatch[2]);
+    const fillMatch = /^fill\s+(.+?)\s+("(?:[^"\\]|\\.)*")(?:\s+--submit)?$/i.exec(line);
+    if (fillMatch) {
+      const target = decodeCommandArg(fillMatch[1]);
+      const value = JSON.parse(fillMatch[2]);
       const state = readState();
       const tab = currentTabId ? state.tabs.find((entry) => entry.id === currentTabId) : undefined;
-      if (!tab) throw new Error("no current tab for type");
-      if (selector !== "#viewad-contact-message") throw new Error(`unknown field: ${selector}`);
+      if (!tab) throw new Error("no current tab for fill");
+      if (target !== LIVE_MESSAGE_FIELD) throw new Error(`unknown field: ${target}`);
       if (!tab.contactOpen) throw new Error("contact form is not open");
       tab.draftMessage = String(value);
       writeState(state);
-      logEvent("form_type", { clientName, id: tab.id, selector });
-      outputs.push(`typed into ${selector}`);
+      logEvent("form_fill", { clientName, id: tab.id, selector: target });
+      outputs.push(`filled ${target}`);
       continue;
     }
 
-    const clickMatch = /^click\s+(\S+)$/i.exec(line);
+    if (/^type\b/i.test(line)) {
+      const typeMatch = /^type\s+("(?:[^"\\]|\\.)*")$/i.exec(line);
+      if (!typeMatch) throw new Error("type takes at most 1 argument; quote text with spaces in double quotes");
+      const state = readState();
+      const tab = currentTabId ? state.tabs.find((entry) => entry.id === currentTabId) : undefined;
+      if (!tab) throw new Error("no current tab for type");
+      if (!tab.contactOpen) throw new Error("contact form is not open");
+      tab.draftMessage = String(JSON.parse(typeMatch[1]));
+      writeState(state);
+      logEvent("form_type", { clientName, id: tab.id });
+      outputs.push("typed text");
+      continue;
+    }
+
+    const clickMatch = /^click\s+(.+)$/i.exec(line);
     if (clickMatch) {
-      const selector = clickMatch[1];
+      const selector = decodeCommandArg(clickMatch[1]);
       const state = readState();
       const tab = currentTabId ? state.tabs.find((entry) => entry.id === currentTabId) : undefined;
       if (!tab) throw new Error("no current tab for click");
@@ -237,7 +264,7 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
         outputs.push("clicked #viewad-contact-button");
         continue;
       }
-      if (selector === "#viewad-contact-submit") {
+      if (selector === LIVE_SUBMIT_BUTTON) {
         if (LOGGED_OUT) throw new Error("send button is behind a login gate");
         if (!tab.contactOpen || !tab.draftMessage) throw new Error("contact form is not filled");
         logEvent("form_submit_click", { clientName, id: tab.id });
@@ -245,14 +272,14 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
           tab.url = "https://www.kleinanzeigen.de/captcha.html";
           tab.title = "CUBA human verification";
           writeState(state);
-          outputs.push("clicked #viewad-contact-submit");
+          outputs.push(`clicked ${LIVE_SUBMIT_BUTTON}`);
           continue;
         }
         if (SEND_MODE === "lost") {
           // Click appears to work, but the platform never records the thread.
           tab.sent = true;
           writeState(state);
-          outputs.push("clicked #viewad-contact-submit");
+          outputs.push(`clicked ${LIVE_SUBMIT_BUTTON}`);
           continue;
         }
         const n = state.sentMessages.length + 1;
@@ -264,7 +291,7 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
         });
         tab.sent = true;
         writeState(state);
-        outputs.push("clicked #viewad-contact-submit");
+        outputs.push(`clicked ${LIVE_SUBMIT_BUTTON}`);
         continue;
       }
       throw new Error(`unknown click target: ${selector}`);

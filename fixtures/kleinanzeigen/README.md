@@ -10,10 +10,11 @@ Both files were reduced to the markup the read-only parser needs:
 - Search: the 27 `<article data-adid=... data-href=...>` cards with their JSON-LD, plus the next-page link. Two ads appear twice in the saved page (top placement and list), so the 27 cards have 25 unique ad ids.
 - Listing: the page title, the main JSON-LD, the poster card, the contact form markup, the `_csrf` / `_csrf_header` meta tags, and an `isLoggedIn` state line.
 
-Synthetic test data for the guarded send (issue 4):
+Synthetic and sanitized test data for the guarded send (issue 4):
 
-- The send tests build a logged-in variant of `listing.html` in memory (replacing the login state and the redacted CSRF placeholder with a test sentinel) and a synthetic messages page with `li.message-thread[data-conversation-id][data-thread-url]`, `span.message-thread--poster`, `span.message-thread--ad-title` and `div.message-item[data-message-id][data-direction]`. The real logged-in messages-page markup has not been observed; the parser in `src/platforms/kleinanzeigen/messages.ts` must be checked against a real page before live sending.
-- No new HTML fixture is committed for the send path. No cookies, session ids, emails, phone numbers or real messages are included.
+- The send tests build a logged-in variant of `listing.html` in memory (replacing the login state and the redacted CSRF placeholder with a test sentinel).
+- `messages-logged-in.html` — sanitized fixture for the real logged-in messages page checked read-only on 2026-12-30. It contains the conversation list (`article.ConversationListItem`), selected conversation wrapper (`div[data-testid="conversation-wrapper"]`), header ad title, `ul.MessageList` entries with UUID-style `data-testid` values, one `INBOUND` bubble and two `OUTBOUND` bubbles (only the last one equals the approved test message). The account label is replaced with `[REDACTED]`; no real account email, conversation id, cookie, token or CSRF value is included.
+- The tests also generate small variations of that structure in memory (wrong recipient, wrong title, incoming-only message, changed text, missing wrapper).
 
 Sanitization before commit:
 

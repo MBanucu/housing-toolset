@@ -1,0 +1,98 @@
+<!doctype html>
+<!--
+  Sanitized Kleinanzeigen messages-page fixture for offline tests.
+  Structure follows the logged-in page checked read-only on 2026-12-30:
+  conversation list articles, selected conversation wrapper, header ad title,
+  MessageList entries with message-id test ids and OUTBOUND/INBOUND bubbles.
+  No account email, cookies, tokens, CSRF values, or real conversation ids.
+-->
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <title>Kleinanzeigen | Meine Nachrichten</title>
+</head>
+<body>
+  <header class="site-header">
+    <span class="account">angemeldet als: [REDACTED]</span>
+    <button data-testid="notification-center-bell" type="button">Benachrichtigungen</button>
+  </header>
+  <main>
+    <div id="conversation-list" data-testid="conversation-list" class="h-full w-full max-w-[422px] overflow-y-scroll">
+      <div class="infinite-scroll-component__outerdiv">
+        <div class="infinite-scroll-component ">
+          <div class="ConversationByDateList">
+            <article class="jsx-1828026546 ConversationListItem ConversationListItem--Grid hover:bg-primaryContainer is-highlighted">
+              <div class="jsx-1828026546 ml-xsmall mr-medium max-w-[56px] shrink-0 grow basis-[56px]">
+                <div class="jsx-1828026546 AdImage">S</div>
+              </div>
+              <div class="jsx-1828026546 min-w-none shrink grow basis-auto">
+                <div><span>S.B</span> <span>Heute 7:52</span></div>
+                <div>Möbliertes WG-Zimmer in Karlsruhe-Mühlburg – ab sofort frei!</div>
+                <div>Guten Tag, ich interessiere mich für Ihre Anzeige „Möbliertes WG-Zimmer in…</div>
+              </div>
+            </article>
+            <article class="jsx-1828026546 ConversationListItem ConversationListItem--Grid hover:bg-primaryContainer">
+              <div class="jsx-1828026546 ml-xsmall mr-medium max-w-[56px] shrink-0 grow basis-[56px]">
+                <div class="jsx-1828026546 AdImage">A</div>
+              </div>
+              <div class="jsx-1828026546 min-w-none shrink grow basis-auto">
+                <div><span>A.B</span> <span>Gestern 18:10</span></div>
+                <div>Andere Wohnung in Karlsruhe</div>
+                <div>Vielen Dank für Ihre Nachricht.</div>
+              </div>
+            </article>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div data-testid="conversation-wrapper" class="relative h-full bg-surfaceSubdued">
+      <div class="flex h-full flex-col">
+        <div>
+          <header class="flex items-center justify-between border-0 border-b border-solid">
+            <div class="mx-xsmall shrink-0 grow basis-[240px] overflow-y-visible truncate">
+              <a class="" href="https://www.kleinanzeigen.de/s-anzeige/example">Möbliertes WG-Zimmer in Karlsruhe-Mühlburg – ab sofort frei!</a>
+            </div>
+            <div class="flex items-center gap-medium">
+              <button data-testid="button-element" type="button">Optionen</button>
+            </div>
+          </header>
+          <div class="flex-auto overflow-y-scroll">
+            <article class="m-xsmall overflow-hidden rounded-medium border border-solid">
+              <h2 class="sr-only">Sicherheitshinweis</h2>
+              <p>Treffe dich nicht außerhalb des Ortes und überweise kein Geld im Voraus.</p>
+            </article>
+            <div class="m-xsmall text-right text-onSurfaceSubdued">Automatische Nachricht</div>
+            <ul class="jsx-2051974529 MessageList">
+              <li data-testid="0a5c1f5e-3b7d-4f3e-9a2d-6c1b8e4f7a10">
+                <div class="my-xsmall mb-medium flex first:mt-none justify-end">
+                  <div data-testid="OUTBOUND" class="overflow-hidden bg-primary text-onPrimary">Guten Tag,
+ich interessiere mich für Ihre Anzeige „Möbliertes WG-Zimmer in Karlsruhe-Mühlburg – ab sofort frei!“.</div>
+                </div>
+              </li>
+              <li data-testid="7b3c2d1e-5f6a-4b8c-9d0e-1f2a3b4c5d6e">
+                <div class="my-xsmall mb-medium flex first:mt-none justify-start">
+                  <div data-testid="INBOUND" class="overflow-hidden bg-surfaceSubdued text-onSurface">Guten Tag, das Zimmer ist noch frei.</div>
+                </div>
+              </li>
+              <li data-testid="8f14e45f-ea2c-4c1a-9b7d-3c2a1b4c5d6e">
+                <div class="my-xsmall mb-medium flex first:mt-none justify-end">
+                  <div data-testid="OUTBOUND" class="overflow-hidden bg-primary text-onPrimary">Guten Tag,
+
+bitte senden Sie mir ein Mietangebot für die Wohnung in der Bachstraße 33.
+
+Mit freundlichen Grüßen
+Michael Banucu</div>
+                </div>
+              </li>
+            </ul>
+          </div>
+          <div class="reply-box">
+            <textarea data-testid="reply-box-file-input"></textarea>
+            <button data-testid="submit-button" type="button">Senden</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+</body>
+</html>
