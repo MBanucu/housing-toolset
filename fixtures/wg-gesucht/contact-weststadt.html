@@ -1,0 +1,50 @@
+<!doctype html>
+<!--
+  Sanitized WG-Gesucht contact-page fixture for offline tests.
+  Structure follows the logged-in contact page checked read-only on 2026-12-30
+  for listing 14491385 (Moningerstr. 15, 76135 Karlsruhe-Weststadt):
+  form#messenger_form, label for message_input, textarea#message_input
+  (name=content, rows=20, maxlength=10000), the "Vorlage einfügen" / "Anhang"
+  buttons, a submit button "Senden", and the visible security-tips modal
+  #sec_advice with button#sec_advice_submit_button.
+  Abridged and sanitized: no account name or email, no cookies, session ids,
+  CSRF values or tokens, and no real message content.
+-->
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <title>Nachricht senden an Jonas Huber WG-Zimmer in Karlsruhe-Weststadt :: WG-Gesucht.de</title>
+</head>
+<body>
+  <div id="master_wrapper" class="position-relative">
+    <div id="site_wrapper" class="container">
+      <div id="main_content" class="row">
+        <div id="main_column" class="col-xs-12 col-md-8 col-md-push-4">
+          <h1>Nachricht senden an Jonas Huber</h1>
+          <div class="conversation_title">12 m2 – Helles WG-Zimmer in der Weststadt | 3er-WG im Neustart | 350 €</div>
+          <form id="messenger_form" action="/nachricht-senden/wg-zimmer-in-Karlsruhe-Weststadt.14491385.html" method="post">
+            <label for="message_input">Nachricht schreiben:</label>
+            <textarea id="message_input" class="form-control wgg_input no-resize" name="content" rows="20" maxlength="10000"></textarea>
+            <button class="new_conversation_message_template_btn conversation_action_button wgg-btn wgg-btn-tertiary wgg-btn-sm" type="button">Vorlage einfügen</button>
+            <button class="conversation_action_button wgg-btn wgg-btn-tertiary wgg-btn-sm px25" type="button" data-toggle="modal" data-target="#attachment_options_modal">Anhang</button>
+            <button class="wgg-btn wgg-btn-primary wgg-btn-sm wgg-btn-xs-block wgg-btn-sm-block" type="submit">Senden</button>
+          </form>
+          <div id="sec_advice" class="modal fade noprint in" role="dialog">
+            <div class="wgg-modal-dialog" role="document">
+              <div class="wgg-modal-content">
+                <div class="wgg-modal-body">
+                  <h2>Sicherheitstipps</h2>
+                  <p>Sicherheitstipps für die erste Kontaktaufnahme (gekürzt).</p>
+                </div>
+                <div class="wgg-modal-footer">
+                  <button id="sec_advice_submit_button" class="wgg-btn wgg-btn-primary wgg-btn-md wgg-btn-xs-block no-capitalize" data-dismiss="modal" type="button">Ich habe die Sicherheitstipps gelesen</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

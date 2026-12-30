@@ -27,9 +27,10 @@ import {
 const ROOT = join(import.meta.dirname, '..', '..');
 const LISTING_FIXTURE = readFileSync(join(ROOT, 'fixtures', 'wg-gesucht', 'listing-weststadt.html'), 'utf8');
 const CUBA_FIXTURE = readFileSync(join(ROOT, 'fixtures', 'wg-gesucht', 'cuba.html'), 'utf8');
+const CONTACT_FIXTURE = readFileSync(join(ROOT, 'fixtures', 'wg-gesucht', 'contact-weststadt.html'), 'utf8');
 const LISTING_URL = 'https://www.wg-gesucht.de/wg-zimmer-in-Karlsruhe-Weststadt.14491385.html';
 const LISTING_ID = '14491385';
-const RECIPIENT = 'Jonas';
+const RECIPIENT = 'Jonas Huber';
 const LISTING_TITLE = '12 m2 – Helles WG-Zimmer in der Weststadt | 3er-WG im Neustart | 350 €';
 const MESSAGE = [
 	'Guten Tag,',
@@ -95,7 +96,7 @@ function messagesPage(
 type BatchKind = 'open' | 'send' | 'verify' | 'other';
 
 function batchKind(commands: string[]): BatchKind {
-	if (commands.some((line) => line.startsWith(`click ${CONTACT_LINK_SELECTOR}`))) return 'send';
+	if (commands.some((line) => line.startsWith(`click ${JSON.stringify(CONTACT_LINK_SELECTOR)}`))) return 'send';
 	if (commands.some((line) => line.startsWith('goto ')) && commands.some((line) => line.includes('nachrichten.html'))) {
 		return 'verify';
 	}
@@ -221,8 +222,10 @@ test('happy path: approved draft is filled, sent, then verified in the messages 
 		assert.deepEqual([...new Set(calls.map((call) => call.agent))], ['freebuff-26']);
 		assert.equal(sends().length, 1);
 		assert.deepEqual(sends()[0].commands, buildSendCommands(LISTING_URL, MESSAGE));
-		assert.ok(sends()[0].commands.includes(`type ${MESSAGE_FIELD_SELECTOR} ${JSON.stringify(MESSAGE)}`));
-		assert.ok(sends()[0].commands.includes(`click ${SUBMIT_BUTTON_SELECTOR}`));
+		assert.ok(sends()[0].commands.includes('wait 3000'));
+		assert.ok(sends()[0].commands.includes(`fill ${JSON.stringify(MESSAGE_FIELD_SELECTOR)} ${JSON.stringify(MESSAGE)}`));
+		assert.ok(sends()[0].commands.includes(`click ${JSON.stringify(SUBMIT_BUTTON_SELECTOR)}`));
+		assert.ok(!sends()[0].commands.some((line) => line.startsWith('type ')));
 		const open = calls.find((call) => call.kind === 'open')!;
 		assert.deepEqual(open.commands, [`goto ${LISTING_URL}`, 'get text']);
 		const verify = calls.find((call) => call.kind === 'verify')!;
@@ -709,4 +712,34 @@ test('messages parser matches recipient, title, exact text and timestamp and rej
 
 	assert.equal(verifyMessageInThreads('', input).reason, 'empty_page');
 	assert.equal(verifyMessageInThreads('<html>Hallo</html>', input).reason, 'not_a_messages_page');
+});
+
+test('contact selectors and send commands match the checked WG-Gesucht contact markup', () => {
+	// The listing fixture carries the real "Nachricht senden" anchor (wgg-btn-primary,
+	// href /nachricht-senden/<slug>.<id>.html) that CONTACT_LINK_SELECTOR targets.
+	assert.equal(CONTACT_LINK_SELECTOR, "a.wgg-btn-primary[href*='nachricht-senden']");
+	assert.match(LISTING_FIXTURE, /class="[^"]*\bwgg-btn-primary\b[^"]*"[^>]*href="https:\/\/www\.wg-gesucht\.de\/nachricht-senden\/wg-zimmer-in-Karlsruhe-Weststadt\.14491385\.html"/);
+	assert.equal(MESSAGE_FIELD_SELECTOR, '#message_input');
+	assert.equal(SUBMIT_BUTTON_SELECTOR, '#messenger_form button[type=submit]');
+
+	// Sanitized fixture of the logged-in contact page checked read-only on 2026-12-30.
+	assert.match(CONTACT_FIXTURE, /<form id="messenger_form"/);
+	assert.match(CONTACT_FIXTURE, /<label for="message_input">Nachricht schreiben:<\/label>/);
+	assert.match(CONTACT_FIXTURE, /<textarea id="message_input"[^>]*name="content"[^>]*maxlength="10000"/);
+	assert.match(CONTACT_FIXTURE, /<button class="[^"]*\bwgg-btn-primary\b[^"]*" type="submit">Senden<\/button>/);
+	assert.match(CONTACT_FIXTURE, /<div id="sec_advice" class="modal fade noprint in" role="dialog">/);
+	assert.match(CONTACT_FIXTURE, /<button id="sec_advice_submit_button"[^>]*>Ich habe die Sicherheitstipps gelesen<\/button>/);
+	// No private data or secrets in the fixture.
+	const contactBody = CONTACT_FIXTURE.replace(/<!--[\s\S]*?-->/g, '');
+	assert.doesNotMatch(contactBody, /csrf|token|cookie|PHPSESSID|@/i);
+
+	// The send batch uses the real Browser MCP grammar: quoted targets, wait for
+	// the contact page, fill (not the selector-taking type form), quoted click.
+	assert.deepEqual(buildSendCommands(LISTING_URL, MESSAGE), [
+		`goto ${LISTING_URL}`,
+		`click ${JSON.stringify(CONTACT_LINK_SELECTOR)}`,
+		'wait 3000',
+		`fill ${JSON.stringify(MESSAGE_FIELD_SELECTOR)} ${JSON.stringify(MESSAGE)}`,
+		`click ${JSON.stringify(SUBMIT_BUTTON_SELECTOR)}`
+	]);
 });

@@ -1,10 +1,12 @@
 // Post-send verification parser for the WG-Gesucht messages page
 // (`https://www.wg-gesucht.de/nachrichten.html`).
 //
-// The real page markup for a logged-in account has not been observed yet:
-// this parser reads the synthetic structure documented in
+// The real page markup for a logged-in account has not been fully observed
+// yet: on 2026-12-30 the logged-in `/nachrichten.html` was checked read-only
+// and showed only the conversation list. Thread/message-bubble markup was not
+// seen. This parser still reads the synthetic structure documented in
 // `fixtures/wg-gesucht/README.md` and must be checked against a real logged-in
-// page before live sending is enabled. It never reads tokens, cookies or
+// thread view before live sending is enabled. It never reads tokens, cookies or
 // account data; it only matches the recipient, the ad title, the exact
 // approved message text and a timestamp.
 
