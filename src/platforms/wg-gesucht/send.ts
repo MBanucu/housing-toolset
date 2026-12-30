@@ -27,16 +27,28 @@
 //
 // The contact link, message field and submit button selectors below were
 // checked read-only against the logged-in WG-Gesucht pages on 2026-12-30.
-// The logged-in listing contact box shows the approved recipient in
-// `.contact_box_sticky b`; the contact link still carries the `auth_required`
-// class while logged in, so the guard checks the visible recipient and the
-// contact form, not that class. The thread markup read by `messages.ts` and
-// opened from the conversation list was checked read-only on the logged-in
-// account on 2026-12-30.
+// The real listing has three matching "Nachricht senden" anchors: one in a
+// hidden modal, one visible in `#utilities_rhs`, and one in the hidden
+// `.contact_box_sticky` clone. `click` uses Playwright strict mode, so the
+// selector is scoped to the unique visible link in `#utilities_rhs`; the
+// pre-click guard also requires exactly one visible match. The visible
+// recipient name is `.rhs_contact_information .user_profile_info p.mb0`; the
+// `.contact_box_sticky b` fallback is accepted only when that element is
+// visible. The contact link still carries the `auth_required` class while
+// logged in, so the guard checks the visible recipient and the contact form,
+// not that class. The thread markup read by `messages.ts` and opened from the
+// conversation list was checked read-only on the logged-in account on
+// 2026-12-30.
 
 import { detectHumanCheck, HUMAN_CHECK_MESSAGE, HUMAN_CHECK_URL_PATTERNS } from './human-check.ts';
 import { HousingToolsetError } from '../../core/errors.ts';
 import { sha256Hex, type HousingLedger, type RequestRecord } from '../../core/ledger.ts';
+import {
+	WG_CONTACT_LINK_SELECTOR,
+	boundedWorkerErrorForAudit,
+	parseStrictContactClickProof,
+	parseWorkerErrorCommand
+} from '../../core/pre-send-recovery.ts';
 import { assertTransition } from '../../core/state-machine.ts';
 import { parseThreadVerificationPayload, verifyThreadPayload } from './messages.ts';
 import { parseListingHtml } from './parse.ts';
@@ -46,19 +58,19 @@ import { tryParseListingUrl } from './url.ts';
 export const MESSAGES_URL = 'https://www.wg-gesucht.de/nachrichten.html';
 
 // Selectors checked read-only on the logged-in WG-Gesucht pages on 2026-12-30:
-// the listing's "Nachricht senden" links carry wgg-btn-primary and point to
+// the visible "Nachricht senden" link lives in `#utilities_rhs` and points to
 // /nachricht-senden/<slug>.<id>.html; the contact page has form#messenger_form
 // with textarea#message_input (name=content) and a submit button.
-export const CONTACT_LINK_SELECTOR = "a.wgg-btn-primary[href*='nachricht-senden']";
+export const CONTACT_LINK_SELECTOR = WG_CONTACT_LINK_SELECTOR;
 export const MESSAGE_FIELD_SELECTOR = '#message_input';
 export const SUBMIT_BUTTON_SELECTOR = '#messenger_form button[type=submit]';
 
-// Guard before any click: the logged-in listing must show the contact link and
-// the contact box must show the approved recipient. On a logged-out page the
-// contact box shows "Private:r Nutzer:in" instead of the name, so the guard
-// throws and the worker stops the batch before the contact link is clicked.
-// The adapter maps this marker to `login_required` and releases the draft back
-// to `approved`.
+// Guard before any click: the logged-in listing must show exactly one visible
+// contact link (Playwright strict mode needs a unique click target) and a
+// visible approved recipient name. On a logged-out page the contact box shows
+// "Private:r Nutzer:in" instead of the name, so the guard throws and the worker
+// stops the batch before the contact link is clicked. The adapter maps this
+// marker to `login_required` and releases the draft back to `approved`.
 export const PRE_SEND_GUARD_MARKER = 'PRE_SEND_LOGIN_REQUIRED';
 // Marks the list-page eval that opens the matching conversation thread. The
 // eval schedules the link click on the current tab; the following wait lets
@@ -83,7 +95,7 @@ export const THREAD_MESSAGE_TEXT_CAP = 4000;
 
 export function buildPreSendGuardCommand(recipientName: string): string {
 	const wanted = normalizeName(recipientName);
-	return `eval (()=>{const link=document.querySelector(${JSON.stringify(CONTACT_LINK_SELECTOR)});const card=document.querySelector('.contact_box_sticky');const nameEl=card?card.querySelector('b'):null;const norm=(v)=>String(v||'').replace(/\\s+/g,' ').trim().toLowerCase();if(!link||!card||!nameEl||!norm(nameEl.textContent).includes(${JSON.stringify(wanted)})){throw new Error('${PRE_SEND_GUARD_MARKER}')}return 'contact_ready'})()`;
+	return `eval (()=>{const sel=${JSON.stringify(CONTACT_LINK_SELECTOR)};const visible=(el)=>{if(!el)return false;const r=el.getBoundingClientRect();const s=getComputedStyle(el);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'&&s.opacity!=='0'};const links=[...document.querySelectorAll(sel)];if(links.length!==1||!visible(links[0])){throw new Error('${PRE_SEND_GUARD_MARKER}')}const names=[...document.querySelectorAll('.rhs_contact_information .user_profile_info p.mb0, .contact_box_sticky b, .user_profile_info b')].filter(visible);const norm=(v)=>String(v||'').replace(/\\s+/g,' ').trim().toLowerCase();if(!names.some((el)=>norm(el.textContent).includes(${JSON.stringify(wanted)}))){throw new Error('${PRE_SEND_GUARD_MARKER}')}return 'contact_ready'})()`;
 }
 
 export function buildOpenThreadCommand(listingTitle: string): string {
@@ -206,6 +218,64 @@ export function buildSendCommands(
 }
 
 /** The verification payload is the last output of the single send batch. */
+// Record where a failed batch stopped so a narrow pre-send recovery can be
+// checked later from the audit trail. Only a failure at the contact-link click
+// rejected by strict mode, or before that click, counts as a pre-send proof.
+export function classifySendBatchFailure(
+	result: WorkerRunResult,
+	commands: string[],
+	messageText: string
+): {
+	failedCommandIndex: number | null;
+	failedCommandKind: string | null;
+	failureStage: 'before_contact_click' | 'contact_click_not_executed' | 'after_contact_click' | 'unknown';
+	preSendProof: boolean;
+	workerStep: number | null;
+	workerError: string;
+} {
+	const raw = String(result.message ?? '');
+	let clean = raw;
+	if (messageText) {
+		clean = clean.split(messageText).join('[message text redacted]');
+	}
+	const workerError = boundedWorkerErrorForAudit(clean);
+	const parsed = parseWorkerErrorCommand(raw);
+	let failedCommandIndex: number | null = null;
+	let failedCommandKind: string | null = parsed?.kind || null;
+	if (parsed) {
+		const truncated = parsed.command.endsWith('…');
+		const withoutEllipsis = truncated ? parsed.command.slice(0, -1) : parsed.command;
+		const index = commands.findIndex((command) =>
+			command === parsed.command || (truncated && command.startsWith(withoutEllipsis))
+		);
+		if (index >= 0) {
+			failedCommandIndex = index;
+			failedCommandKind = commands[index].split(/\s+/, 1)[0] ?? failedCommandKind;
+		}
+	}
+	const strictProof = parseStrictContactClickProof(raw);
+	let failureStage: 'before_contact_click' | 'contact_click_not_executed' | 'after_contact_click' | 'unknown' =
+		'unknown';
+	let preSendProof = false;
+	if (strictProof && failedCommandIndex === 2) {
+		failureStage = 'contact_click_not_executed';
+		preSendProof = true;
+	} else if (failedCommandIndex === 0 || failedCommandIndex === 1) {
+		failureStage = 'before_contact_click';
+		preSendProof = true;
+	} else if (failedCommandIndex !== null && failedCommandIndex >= 2) {
+		failureStage = 'after_contact_click';
+	}
+	return {
+		failedCommandIndex,
+		failedCommandKind,
+		failureStage,
+		preSendProof,
+		workerStep: parsed?.step ?? null,
+		workerError
+	};
+}
+
 export function extractVerificationOutput(result: WorkerRunResult): string | null {
 	if (Array.isArray(result.outputs) && result.outputs.length > 0) {
 		const last = result.outputs[result.outputs.length - 1];
@@ -441,11 +511,8 @@ export async function runGuardedSend(
 	//    thread page and read its verification payload from the same tab.
 	//    From the first command of this batch on, the outcome is uncertain
 	//    unless the thread is verified in the platform's own thread page.
-	const batch = await runWorker(
-		options.worker,
-		options.agent,
-		buildSendCommands(ref.url, record.message_text, record.recipient_name, listing.title)
-	);
+	const sendCommands = buildSendCommands(ref.url, record.message_text, record.recipient_name, listing.title);
+	const batch = await runWorker(options.worker, options.agent, sendCommands);
 
 	const batchChallenge = challengeFromWorker(batch, ref.url);
 	if (batchChallenge) {
@@ -476,11 +543,12 @@ export async function runGuardedSend(
 		);
 	}
 	if (!batch.ok) {
+		const failure = classifySendBatchFailure(batch, sendCommands, record.message_text);
 		ledger.recordEvent(record.id, {
 			event: 'send_error',
 			reason: `browser worker error in the send batch: ${batch.code ?? 'tool_error'}`,
 			actor,
-			metadata: { stage: 'send_batch', code: batch.code ?? 'tool_error' }
+			metadata: { stage: 'send_batch', code: batch.code ?? 'tool_error', ...failure }
 		});
 		ledger.markSentUnverified(record.id, {
 			reason: `send batch outcome uncertain: ${batch.code ?? 'tool_error'}`,

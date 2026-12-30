@@ -192,3 +192,114 @@ test('CLI send-live for wg-gesucht requires an approved draft and matching appro
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test('CLI recover-pre-send returns a proven pre-click sent_unverified draft to approved and writes worker error and log evidence', async () => {
+	const dir = mkdtempSync(join(tmpdir(), 'housing-wg-recover-cli-'));
+	try {
+		const ledger = new HousingLedger({ stateDir: dir });
+		const workerError =
+			`✗ step 1: click "a.wgg-btn-primary[href*='nachricht-senden']" — a.wgg-btn-primary[href*='nachricht-senden'] matched 3 elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)\n` +
+			'Page: https://www.wg-gesucht.de/wg-zimmer-in-Karlsruhe-Weststadt.14491385.html — "12 m2 – Helles WG-Zimmer in der Weststadt"';
+		let id: string;
+		try {
+			const prepared = ledger.prepare(
+				{
+					platform: 'wg-gesucht',
+					listingUrl: LISTING_URL,
+					listingId: LISTING_ID,
+					recipientName: RECIPIENT,
+					purpose: 'mietangebot',
+					messageText: MESSAGE
+				},
+				{ actor: 'freebuff-27' }
+			);
+			id = prepared.request.id;
+			ledger.approve(
+				id,
+				{ approvalRef: 'room-messages-3408-3434', approver: 'michael', messageSha256: prepared.request.message_sha256 },
+				{ actor: 'michael' }
+			);
+			ledger.beginSend(id, { approvalRef: 'room-messages-3408-3434', actor: 'freebuff-27' });
+			ledger.recordEvent(id, {
+				event: 'send_error',
+				reason: 'browser worker error in the send batch: tool_error',
+				actor: 'freebuff-27',
+				metadata: { stage: 'send_batch', code: 'tool_error' }
+			});
+			ledger.markSentUnverified(id, { reason: 'send batch outcome uncertain: tool_error', actor: 'freebuff-27' });
+		} finally {
+			ledger.close();
+		}
+
+		// Build the worker log evidence inside the send_started..sent_unverified audit window.
+		const ledger2 = new HousingLedger({ stateDir: dir });
+		let logLines: string[];
+		try {
+			const audit = ledger2.auditEvents(id);
+			const start = Date.parse(audit.find((event) => event.event === 'send_started')!.created_at);
+			const end = Date.parse(audit.find((event) => event.event === 'sent_unverified')!.created_at);
+			const tabId = '1233002878';
+			logLines = [
+				JSON.stringify({ at: new Date(start).toISOString(), pid: 1, event: 'operation_start', agent: 'freebuff-27', lines: 14 }),
+				JSON.stringify({ at: new Date(start + Math.floor((end - start) / 2)).toISOString(), pid: 1, event: 'tab_owned', agent: 'freebuff-27', tabId }),
+				JSON.stringify({ at: new Date(end).toISOString(), pid: 1, event: 'tab_closed', agent: 'freebuff-27', tabId })
+			];
+		} finally {
+			ledger2.close();
+		}
+		const logPath = join(dir, 'worker.log');
+		writeFileSync(logPath, `${logLines.join('\n')}\n`, 'utf8');
+
+		const result = await runCoreCli(dir, [
+			'recover-pre-send',
+			id,
+			'--worker-error',
+			workerError,
+			'--worker-log-file',
+			logPath,
+			'--reason',
+			'narrow recovery approved in #3505/#3507',
+			'--actor',
+			'freebuff-27',
+			'--recovery-ref',
+			'room-messages-3505-3507',
+			'--json'
+		]);
+		assert.equal(result.code, 0, result.stderr);
+		const parsed = JSON.parse(result.stdout) as Record<string, any>;
+		assert.equal(parsed.ok, true);
+		assert.equal(parsed.request.state, 'approved');
+		assert.equal(parsed.request.approval_ref, 'room-messages-3408-3434');
+		const ledger3 = new HousingLedger({ stateDir: dir });
+		try {
+			const audit = ledger3.auditEvents(id);
+			const last = audit.at(-1)!;
+			assert.equal(last.event, 'recovered_pre_send');
+			assert.equal(last.previous_state, 'sent_unverified');
+			assert.equal(last.new_state, 'approved');
+			const metadata = JSON.parse(last.metadata) as Record<string, any>;
+			assert.equal(metadata.proof.kind, 'contact_click_not_executed');
+			assert.match(metadata.workerError, /matched 3 elements/);
+			assert.equal(metadata.workerLogEvidence.tabId, '1233002878');
+			assert.equal(metadata.recoveryRef, 'room-messages-3505-3507');
+			// Refused on a plain approved draft.
+			const approvedOnly = ledger3.prepare({
+				platform: 'wg-gesucht',
+				listingUrl: LISTING_URL,
+				listingId: '14491386',
+				recipientName: RECIPIENT,
+				purpose: 'mietangebot',
+				messageText: MESSAGE
+			}).request;
+			ledger3.approve(approvedOnly.id, {
+				approvalRef: 'room-messages-other',
+				approver: 'michael',
+				messageSha256: approvedOnly.message_sha256
+			});
+		} finally {
+			ledger3.close();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

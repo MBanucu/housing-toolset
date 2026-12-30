@@ -43,6 +43,7 @@ All CLI commands accept `--json` for machine-readable output. MCP calls use:
 | correct-recipient | `node src/cli.ts correct-recipient <id> --recipient "<account name>" [--reason <text>] --actor <name> --json` (unsent approved or failed draft; message text, hash and approval stay) | not exposed over MCP |
 | send | `node src/cli.ts send <id> --json` (always refuses with `send_adapter_unavailable`) | `send` with `{"id":"<id>"}` |
 | send-live | `node src/cli.ts send-live <id> --agent <name> [--approval-ref <ref>] --json` (explicit live send; needs `HOUSING_TOOLSET_LIVE_SEND=1`) | not exposed over MCP |
+| recover-pre-send | `node src/cli.ts recover-pre-send <id> --worker-error "<worker error>" --worker-log-file <worker.log> --reason "<why>" --actor <name> [--recovery-ref <ref>] --json` (narrow `sent_unverified -> approved` only when the audit, worker error and worker log prove the batch stopped before any click, fill or submit; needs Michael/Muse go-ahead) | not exposed over MCP |
 | verify | `node src/cli.ts verify <id> --json` | `verify` with `{"id":"<id>"}` |
 | thread | `node src/cli.ts thread <id> --json` | `thread` with `{"id":"<id>"}` |
 
@@ -70,7 +71,7 @@ If any page shows a challenge (`cuba.html`, the German "Bitte bestätigen Sie, d
 | `sending` | The guarded adapter is actively sending. | Wait; do not start a parallel send or browser operation. If interrupted, inspect with `show`; do not blindly resend. |
 | `sent` | The send may have reached the platform; thread verification pending. | Run `verify <id>` (or let the adapter finish verification) before reporting success. |
 | `verified` | Found in the platform's own thread with recorded evidence. | Report the thread URL/message id and stop. Terminal; never resend. |
-| `sent_unverified` | Send may have happened but the thread was not found. | Report exactly what was and was not verified; terminal, never retry automatically; ask Michael how to proceed. |
+| `sent_unverified` | Send may have happened but the thread was not found, or a batch failure left the outcome uncertain. | Report exactly what was and was not verified; terminal and never retried automatically. Only with Michael/Muse go-ahead and proof that the batch stopped before any click, fill or submit may `recover-pre-send` return that draft to `approved` with worker error and log evidence in the audit row. |
 | `failed` | Failure before anything could reach the platform. | Report the recorded error. If nothing was sent, `correct-recipient` can return the draft to `approved`; never reuse the same key for a second send without Michael's explicit instruction. |
 
 Useful errors and responses:
