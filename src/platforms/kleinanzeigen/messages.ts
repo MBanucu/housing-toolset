@@ -110,29 +110,47 @@ export interface MessagesVerificationPayload {
   outbound: Array<{ id: string | null; text: string }>;
 }
 
+function parseJson(text: string): { ok: true; value: unknown } | { ok: false } {
+  try {
+    return { ok: true, value: JSON.parse(text) };
+  } catch {
+    return { ok: false };
+  }
+}
+
 /**
  * Parse the bounded JSON payload returned by the verification eval from the
- * logged-in messages page. The daemon prints `compactJson(result)`, so the
- * output is either a JSON object string or (if the eval returned a string) a
- * JSON-encoded string that decodes to the JSON object string. A truncated or
- * malformed payload returns null and the send ends terminal `sent_unverified`.
+ * logged-in messages page. The real Browser MCP worker prefixes each call
+ * output with a `✓ eval ...` trace line, while direct daemon output and the
+ * fake server start with the payload. The daemon prints `compactJson(result)`,
+ * so the payload is either a JSON object string or (if the eval returned a
+ * string) a JSON-encoded string that decodes to the JSON object string. A
+ * truncated or malformed payload returns null and the send ends terminal
+ * `sent_unverified`.
  */
 export function parseVerificationPayload(raw: unknown): MessagesVerificationPayload | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (trimmed === '') return null;
-  let value: unknown;
-  try {
-    value = JSON.parse(trimmed);
-  } catch {
-    return null;
+  let parsed = parseJson(trimmed);
+  if (!parsed.ok) {
+    // Real worker output: a `✓ eval ...` trace line followed by the compact JSON
+    // result. The JSON object is compact on one final line; truncation or a
+    // trailing warning line leaves invalid JSON here and fails safe.
+    const lines = trimmed
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line !== '');
+    const lastLine = lines.at(-1);
+    if (!lastLine) return null;
+    parsed = parseJson(lastLine);
+    if (!parsed.ok) return null;
   }
+  let value: unknown = parsed.value;
   if (typeof value === 'string') {
-    try {
-      value = JSON.parse(value);
-    } catch {
-      return null;
-    }
+    const second = parseJson(value.trim());
+    if (!second.ok) return null;
+    value = second.value;
   }
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
