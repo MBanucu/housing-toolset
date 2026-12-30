@@ -12,6 +12,9 @@ import { runSearchOrchestration } from '../../src/core/housing-search-orchestrat
 import type { HousingSearchCandidate } from '../../src/core/housing-search.ts';
 import { parseSearchHtml } from '../../src/platforms/kleinanzeigen/parse.ts';
 import {
+	FILTER_AGENTS_FILE,
+	buildFilterAgentsMarkdown,
+	buildHousingFilterPrompt,
 	mergeModelFilterDecisions,
 	parseHousingFilterOutput,
 	type ModelFilterRunResult,
@@ -30,6 +33,34 @@ test('configured Karlsruhe sources and criteria', () => {
 	assert.deepEqual(KARLSRUHE_HOUSING_CRITERIA.allowedCities, ['Karlsruhe']);
 	assert.ok(KARLSRUHE_HOUSING_CRITERIA.excludedTerms?.includes('zwischenmiete'));
 	assert.ok(KARLSRUHE_HOUSING_CRITERIA.excludedTerms?.includes('studenten'));
+});
+
+test('filter task lives in AGENTS.md and the offer text is the prompt', () => {
+	assert.equal(FILTER_AGENTS_FILE, 'AGENTS.md');
+	const agents = buildFilterAgentsMarkdown(KARLSRUHE_HOUSING_CRITERIA);
+	assert.match(agents, /558\.90 EUR/);
+	assert.match(agents, /45 m²/);
+	assert.match(agents, /output\.json/);
+	assert.match(agents, /AGENTS\.md/);
+	assert.ok(!agents.includes('input.json'));
+	const prompt = buildHousingFilterPrompt([{
+		listingId: '4008407',
+		platform: 'wg-gesucht',
+		url: 'https://www.wg-gesucht.de/x',
+		title: 'Zimmer am Schloss',
+		cardRentEur: 250,
+		cardSizeSqm: 22,
+		cardCity: 'Karlsruhe',
+		listingTitle: 'Möbliertes Zimmer',
+		listingDescription: 'Erste Zeile\nZweite Zeile mit Studenten-WG.',
+		listingAvailableFrom: '01.01.2027',
+		listingSizeSqm: 22.1,
+	}]);
+	assert.ok(!prompt.includes('\n'));
+	assert.match(prompt, /AGENTS\.md/);
+	assert.match(prompt, /listingId: 4008407/);
+	assert.match(prompt, /listingDescription: Erste Zeile Zweite Zeile mit Studenten-WG\./);
+	assert.match(prompt, /cardRentEur: 250/);
 });
 
 test('orchestration trusts the city check, not location.city, for outside towns', () => {

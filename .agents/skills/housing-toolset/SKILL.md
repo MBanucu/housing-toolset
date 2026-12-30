@@ -141,7 +141,9 @@ hard filter and known-listing dedup from `applications.sqlite` and `ledger.sqlit
 reads the live Freebuff catalog, probes available non-DeepSeek models through the
 real lifecycle socket (tmux PTY, Esc on `purchase_in_use`, never Enter), fetches
 each new listing's full text, and runs the model filter with the selected models.
-Each model writes `output.json`; a candidate is `passed` only when every selected
+Each filter session receives its task and criteria in an `AGENTS.md` file in its
+work directory, and the housing offer text is sent directly as the prompt. Each
+model writes `output.json`; a candidate is `passed` only when every selected
 model passes it unflagged. Everything else is flagged with reasons for review.
 The search never drafts, sends, signs or modifies the ledger.
 
