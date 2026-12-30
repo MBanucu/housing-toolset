@@ -517,6 +517,36 @@ export class HousingLedger {
 		});
 	}
 
+	// Append one audit event without changing the request state. Used for
+	// pauses and refusals that are not transitions (for example a login wall
+	// or a human-check page).
+	recordEvent(
+		id: string,
+		input: { event: string; reason?: string | null; actor?: string; metadata?: Record<string, unknown> }
+	): AuditEvent {
+		const event = requireText(input.event, 'event', 100);
+		if (!/^[a-z][a-z0-9_]*$/.test(event)) {
+			throw validationError('event may only contain lowercase letters, digits and underscore', { field: 'event' });
+		}
+		const reason = input.reason?.trim() || null;
+		return this.transaction(() => {
+			const record = this.requireRow(id);
+			this.appendAudit({
+				requestId: record.id,
+				previousState: record.state,
+				newState: record.state,
+				event,
+				actor: input.actor ?? null,
+				reason,
+				metadata: input.metadata
+			});
+			const row = this.db
+				.prepare('SELECT * FROM audit_events WHERE request_id = ? ORDER BY id DESC LIMIT 1')
+				.get(record.id) as AuditEvent;
+			return { ...row };
+		});
+	}
+
 	// A human check (for example a captcha page) pauses work without changing
 	// the request state. The worker reports the blocked URL and page title.
 	recordHumanCheck(

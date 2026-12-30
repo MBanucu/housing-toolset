@@ -98,6 +98,34 @@ ln -s /path/to/housing-toolset/.agents/skills/housing-toolset       /path/to/age
 
 Use the same link/copy pattern for any Hermes profile skills directory. Do not edit another repository just to install the skill; keep the canonical copy in `housing-toolset` and link to it.
 
+## Kleinanzeigen guarded send (issue 4)
+
+`src/platforms/kleinanzeigen/send.ts` implements the guarded send path. It is offline-tested only. **Live sending stays blocked**: the CLI and MCP `send` tools always validate the request and refuse with `send_adapter_unavailable` without touching the browser worker or the ledger, regardless of environment variables. Only in-process tests inject a fake worker and saved HTML pages; no environment switch can enable a live send. Do not wire the adapter into a live deployment until the real page read is verified, this path is reviewed, and Michael gives the go-ahead.
+
+What the adapter does, in order:
+
+1. Loads the request and checks that it is `approved` with a complete approval binding, a matching `--approval-ref` when given, and a stored message text whose SHA-256 equals the approved hash. Anything else refuses before any browser command.
+2. Checks that the listing URL is an allowlisted Kleinanzeigen listing URL and that its ad id equals the draft listing id.
+3. Re-reads the listing page (saved HTML through the page port in tests) and stops with `pre_send_check_failed` (state `failed`, audit event) when the listing is gone, shows another ad id, is outside the city of Karlsruhe, has another poster name, has no title or has no contact form.
+4. Checks the login state on the re-read page. A logged-out page or login gate stops with `login_required`, records an audit event and leaves the request `approved` (no browser command).
+5. Opens the listing in the worker's one agent tab and reads the visible text. A login wall stops with `login_required`; a bot check page stops with `human_check_required`.
+6. Takes the approval lock (`approved -> sending`) through the ledger. A duplicate or concurrent `send` fails here with `invalid_transition` before the form is touched.
+7. Sends one worker batch: `goto <listing>`, `click #viewad-contact-button`, `type #viewad-contact-message <exact JSON-quoted message>`, `click #viewad-contact-submit`. The worker closes its tab at the end of each batch, so fill and click share a batch. The adapter never calls `/s-anbieter-kontaktieren.json` or any internal endpoint, never reads CSRF values or cookies, and never logs the message text.
+8. A bot check page or worker error in the send batch is uncertain: the request becomes terminal `sent_unverified` (with a `human_check` audit row for a check page) and never retries.
+9. Opens `https://www.kleinanzeigen.de/m-nachrichten.html` in the worker and checks the messages page HTML for a thread with the same poster, the same ad title and the exact approved message text. Only then it records `sent` and `verified` with the thread URL, conversation id and message id. If the thread is missing, the request becomes terminal `sent_unverified`.
+
+The messages-page parser (`src/platforms/kleinanzeigen/messages.ts`) reads a synthetic structure (`li.message-thread[data-conversation-id][data-thread-url]`, `span.message-thread--poster`, `span.message-thread--ad-title`, `div.message-item[data-message-id][data-direction]`). The real logged-in markup has not been observed yet and must be checked against a real page before live use.
+
+CLI and MCP:
+
+```
+node src/cli.ts send <id> [--json]
+```
+
+Both the CLI `send` command and the MCP `send` tool validate the request state first, then refuse with `send_adapter_unavailable` (exit code 5 in the CLI) and change nothing. Adapter exit codes used by tests and later wiring: `4` pre-send check or login required, `6` human check required or `sent_unverified`.
+
+Tests: `tests/kleinanzeigen/send.test.ts` calls `runGuardedSend` with injected fake worker and page ports and synthetic HTML. `tests/kleinanzeigen/send-cli.test.ts` checks that the CLI refuses, including when an offline config file exists in the environment. No test sends a real message or opens a real browser.
+
 ## Safety rules
 
 - Check only listings in the **city of Karlsruhe (Stadtkreis Karlsruhe)** — Michael's Jobcenter is Jobcenter Stadt Karlsruhe. Exclude Pfinztal, Ettlingen, Rheinstetten, Stutensee and other surrounding municipalities; treat an unknown location as needing confirmation.

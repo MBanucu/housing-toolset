@@ -44,7 +44,7 @@ All CLI commands accept `--json` for machine-readable output. MCP calls use:
 | verify | `node src/cli.ts verify <id> --json` | `verify` with `{"id":"<id>"}` |
 | thread | `node src/cli.ts thread <id> --json` | `thread` with `{"id":"<id>"}` |
 
-`prepare` accepts either `--message` or `--message-file`; use `--message-file` for multi-line German text so shell quoting cannot change one character. `approve` must use the exact `message_sha256` shown by `show`. `send` runs the platform's guarded adapter; `verify` checks the platform's own thread; `thread` shows the recorded verification evidence (thread URL, message id, state, or why it is unverified). `status`, `list` and `show` are read-only and safe at any time.
+`prepare` accepts either `--message` or `--message-file`; use `--message-file` for multi-line German text so shell quoting cannot change one character. `approve` must use the exact `message_sha256` shown by `show`. `send` is the guarded send command; while live sending is blocked it refuses with `send_adapter_unavailable` and changes nothing. `verify` checks the platform's own thread; `thread` shows the recorded verification evidence (thread URL, message id, state, or why it is unverified). `status`, `list` and `show` are read-only and safe at any time.
 
 ## Guarded write flow (never skip a step)
 
@@ -80,7 +80,7 @@ Useful errors and responses:
 - `approval_mismatch` / `approval_ref_reused`: the hash/listing or approval reference does not match; stop and ask Michael for a fresh explicit approval; never invent one.
 - `login_required`: the logged-in browser is not logged in; do not attempt login or enter passwords; ask Michael.
 - `human_check_required`: follow the bot-check handoff above; do not solve/bypass/retry.
-- `send_adapter_not_implemented` / `verify_adapter_not_implemented`: the guarded send path is not available in this deployment; stop and report, do not substitute raw browser calls.
+- `send_adapter_unavailable` / `verify_adapter_not_implemented`: the guarded send or verification path is not available in this deployment (send currently always refuses with `send_adapter_unavailable` until live enablement is reviewed, verified and Michael gives the go-ahead); stop and report, do not substitute raw browser calls.
 - `orphan_tab` / `cleanup_failed` / `locked` / `connection_error`: stop browser work, report the tab or lock detail, and wait; never open another tab to work around it.
 
 ## Pre-send checklist
