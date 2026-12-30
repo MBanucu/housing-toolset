@@ -12,6 +12,7 @@ export type HousingErrorCode =
 	| 'send_adapter_not_implemented'
 	| 'verify_adapter_not_implemented'
 	| 'send_adapter_unavailable'
+	| 'live_send_disabled'
 	| 'pre_send_check_failed'
 	| 'login_required'
 	| 'human_check_required'
@@ -60,6 +61,7 @@ export function exitCodeForError(code: HousingErrorCode): number {
 			return EXIT_CODES.conflict;
 		case 'send_adapter_not_implemented':
 		case 'send_adapter_unavailable':
+		case 'live_send_disabled':
 		case 'verify_adapter_not_implemented':
 			return EXIT_CODES.notImplemented;
 		case 'pre_send_check_failed':

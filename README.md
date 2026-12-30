@@ -46,6 +46,7 @@ After Michael has explicitly approved that exact draft (see `docs/workflow.md`):
 ```sh
 node src/cli.ts approve <id> --approval-ref "room-message-<id>" --approver Michael   --message-sha256 <sha256 from prepare/show> --listing-id 3607062728 --actor hermes --json
 node src/cli.ts send <id> --json
+node src/cli.ts send-live <id> --agent <name> --approval-ref "<ref>" --json   # explicit live send, needs HOUSING_TOOLSET_LIVE_SEND=1
 node src/cli.ts verify <id> --json
 node src/cli.ts thread <id> --json
 ```
@@ -100,7 +101,7 @@ Use the same link/copy pattern for any Hermes profile skills directory. Do not e
 
 ## Kleinanzeigen guarded send (issue 4)
 
-`src/platforms/kleinanzeigen/send.ts` implements the guarded send path. It is offline-tested only. **Live sending stays blocked**: the CLI and MCP `send` tools always validate the request and refuse with `send_adapter_unavailable` without touching the browser worker or the ledger, regardless of environment variables. Only in-process tests inject a fake worker and saved HTML pages; no environment switch can enable a live send. Do not wire the adapter into a live deployment until the real page read is verified, this path is reviewed, and Michael gives the go-ahead.
+`src/platforms/kleinanzeigen/send.ts` implements the guarded send path as one worker batch in one tab: open the listing, open the contact dialog, fill the exact approved text, click the visible send control, open `/m-nachrichten.html` and read its HTML from the same tab for verification. It is offline-tested only by default. The CLI and MCP `send` tools still validate the request and refuse with `send_adapter_unavailable` without touching the browser worker or the ledger. The explicit `send-live <id> --agent <name>` CLI command runs the guarded adapter, but only when `HOUSING_TOOLSET_LIVE_SEND=1` is set, the draft is `approved` with a matching approval binding and hash, and the public listing re-read still matches the draft. The single-batch `eval document.documentElement.outerHTML` read must be checked against the real daemon before the first live send.
 
 What the adapter does, in order:
 
@@ -120,9 +121,10 @@ CLI and MCP:
 
 ```
 node src/cli.ts send <id> [--json]
+node src/cli.ts send-live <id> --agent <name> [--approval-ref <ref>] [--actor <name>] [--json]
 ```
 
-Both the CLI `send` command and the MCP `send` tool validate the request state first, then refuse with `send_adapter_unavailable` (exit code 5 in the CLI) and change nothing. Adapter exit codes used by tests and later wiring: `4` pre-send check or login required, `6` human check required or `sent_unverified`.
+Both the CLI `send` command and the MCP `send` tool validate the request state first, then refuse with `send_adapter_unavailable` (exit code 5 in the CLI) and change nothing. The separate explicit `send-live` CLI command refuses with `live_send_disabled` (exit code 5) unless `HOUSING_TOOLSET_LIVE_SEND=1` is set; with the flag it runs the guarded adapter only for an `approved` draft whose approval reference, listing and hash match, in one worker batch in the named agent tab group. Adapter exit codes: `4` pre-send check or login required or approval conflict, `6` human check required or `sent_unverified`.
 
 Tests: `tests/kleinanzeigen/send.test.ts` calls `runGuardedSend` with injected fake worker and page ports and saved/sanitized HTML fixtures, checks the real Browser MCP `fill`/`click` command grammar against the fake daemon, and parses `fixtures/kleinanzeigen/messages-logged-in.html`. `tests/kleinanzeigen/send-cli.test.ts` checks that the CLI refuses, including when an offline config file exists in the environment. No test sends a real message or opens a real browser.
 

@@ -7,6 +7,13 @@ import { readFileSync } from 'node:fs';
 import { EXIT_CODES, HousingToolsetError, exitCodeForError, isHousingToolsetError } from './core/errors.ts';
 import { HousingLedger, type RequestRecord } from './core/ledger.ts';
 import { assertTransition } from './core/state-machine.ts';
+import { runGuardedSend } from './platforms/kleinanzeigen/send.ts';
+import {
+	createPublicListingPages,
+	createWorkerPort,
+	isLiveSendEnabled,
+	LIVE_SEND_ENV
+} from './platforms/kleinanzeigen/live.ts';
 
 
 type ParsedArgs = {
@@ -85,6 +92,9 @@ function usage(): string {
 		'  approve <id> --approval-ref <ref> --approver <name> --message-sha256 <hash>',
 		'          [--listing-id <id>] [--actor <name>]',
 		'  send <id>                      placeholder; validates the request and exits non-zero',
+		'  send-live <id> --agent <name>  explicit live send: one guarded worker batch in one tab;',
+		'          [--approval-ref <ref>] [--actor <name>]',
+		'          (requires ' + LIVE_SEND_ENV + '=1 and an approved draft with matching hash)',
 		'  verify <id>                    placeholder; validates the request and exits non-zero',
 		'  thread <id>                    show recorded thread verification evidence',
 		'',
@@ -273,6 +283,39 @@ async function run(argv: string[]): Promise<number> {
 					'the guarded send adapter is not available in this build; live sending stays blocked and the request was not changed',
 					{ id: record.id, state: record.state }
 				);
+			}
+			case 'send-live': {
+				const parsed = parse(['agent', 'approval-ref', 'actor']);
+				if (parsed.positionals.length !== 1) {
+					throw new HousingToolsetError('validation_error', 'send-live needs exactly one request id');
+				}
+				const agent = requireFlag(parsed.flags, 'agent');
+				if (!/^[a-z0-9][a-z0-9_-]{1,30}$/.test(agent)) {
+					throw new HousingToolsetError('validation_error', `invalid agent name: ${agent}`);
+				}
+				if (!isLiveSendEnabled()) {
+					throw new HousingToolsetError(
+						'live_send_disabled',
+						`live sending is disabled; set ${LIVE_SEND_ENV}=1 to enable the explicit send-live command`,
+						{ id: parsed.positionals[0] }
+					);
+				}
+				const db = open();
+				const result = await runGuardedSend(db, parsed.positionals[0], {
+					agent,
+					approvalRef: stringFlag(parsed.flags, 'approval-ref'),
+					actor: stringFlag(parsed.flags, 'actor') ?? agent,
+					worker: createWorkerPort(),
+					pages: createPublicListingPages(),
+					listingCheck: 'public'
+				});
+				if (wantsJson) printJson(result);
+				else {
+					process.stdout.write(`verified ${result.requestId}\n`);
+					process.stdout.write(`thread: ${result.threadUrl}\n`);
+					process.stdout.write(`message id: ${result.messageId ?? '(none)'}\n`);
+				}
+				return EXIT_CODES.ok;
 			}
 			case 'verify': {
 				const parsed = parse([]);

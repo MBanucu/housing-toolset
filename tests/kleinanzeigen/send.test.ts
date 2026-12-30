@@ -1,9 +1,11 @@
-// Offline tests for the guarded Kleinanzeigen send path (issue 4).
+// Offline tests for the guarded Kleinanzeigen send path (single batch).
 // No network, no real browser, no real account. The browser worker and the
-// page reads are injected fakes; the ledger is a temporary state directory.
+// listing page read are injected fakes; the ledger is a temporary state
+// directory. One test also runs the real worker against the fake Browser MCP
+// daemon to prove one batch and one tab open/close.
 
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -13,9 +15,11 @@ import { HousingLedger, type RequestRecord } from '../../src/core/ledger.ts';
 import { runBrowserCommands } from '../../src/browser/client.ts';
 import { cleanupSandbox, makeSandbox, readFakeState, readLog, startWorker, stopWorkerProc } from '../browser/helpers.ts';
 import { verifyMessageInThreads } from '../../src/platforms/kleinanzeigen/messages.ts';
+import { createWorkerPort } from '../../src/platforms/kleinanzeigen/live.ts';
 import {
 	MESSAGES_URL,
 	MESSAGE_FIELD_SELECTOR,
+	PAGE_HTML_COMMAND,
 	SUBMIT_BUTTON_SELECTOR,
 	buildSendCommands,
 	runGuardedSend,
@@ -126,37 +130,36 @@ function messagesPage(threads: ThreadSpec[]): string {
 	</body></html>`;
 }
 
-type BatchKind = 'open' | 'send' | 'verify' | 'other';
+const DEFAULT_MESSAGES = messagesPage([{ messageId: '8f14e45f-ea2c-4c1a-9b7d-3c2a1b4c5d6e' }]);
 
-function batchKind(commands: string[]): BatchKind {
-	if (commands.some((line) => line.startsWith('click #viewad-contact-button'))) return 'send';
-	if (commands.some((line) => line.startsWith('goto ')) && commands.some((line) => line.includes('m-nachrichten.html'))) {
-		return 'verify';
-	}
-	if (commands.some((line) => line.startsWith('goto '))) return 'open';
-	return 'other';
-}
-
-function makeWorker(overrides: Partial<Record<BatchKind, WorkerRunResult>> = {}) {
-	const calls: Array<{ kind: BatchKind; commands: string[]; agent: string; blocked: string[] }> = [];
+function makeWorker(overrides: { result?: WorkerRunResult; messagesHtml?: string | null } = {}) {
+	const calls: Array<{ commands: string[]; agent: string; blocked: string[] }> = [];
 	const worker: SendWorkerPort = {
 		async run(agent, commands, options) {
-			const kind = batchKind(commands);
-			calls.push({ kind, commands: [...commands], agent, blocked: options.blockedUrlPatterns ?? [] });
-			return overrides[kind] ?? { ok: true, output: '' };
+			calls.push({ commands: [...commands], agent, blocked: options.blockedUrlPatterns ?? [] });
+			if (overrides.result) return overrides.result;
+			const html = overrides.messagesHtml === undefined ? DEFAULT_MESSAGES : overrides.messagesHtml;
+			const outputs = [
+				`navigated to ${LISTING_URL}`,
+				'clicked #viewad-contact-button',
+				'waited',
+				'filled dialog[aria-modal=true] textarea',
+				'clicked send',
+				'waited',
+				`navigated to ${MESSAGES_URL}`,
+				'waited'
+			];
+			if (html !== null) outputs.push(html);
+			return { ok: true, outputs };
 		}
 	};
-	const sends = () => calls.filter((call) => call.kind === 'send');
-	return { worker, calls, sends };
+	return { worker, calls };
 }
 
-function makePages(listing: PageReadResult, messages: PageReadResult): SendPagePort {
+function makePages(listing: PageReadResult): SendPagePort {
 	return {
 		async readListingHtml() {
 			return listing;
-		},
-		async readMessagesHtml() {
-			return messages;
 		}
 	};
 }
@@ -218,19 +221,16 @@ function auditJson(ledger: HousingLedger, id: string): string {
 	return JSON.stringify(ledger.auditEvents(id));
 }
 
-test('happy path: approved draft is filled, sent, then verified in the messages page', async () => {
+test('happy path: listing check, fill, send and verification run in exactly one worker batch', async () => {
 	const h = seed();
 	try {
-		const { worker, calls, sends } = makeWorker();
+		const { worker, calls } = makeWorker();
 		const result = await runGuardedSend(h.ledger, h.id, {
 			agent: 'freebuff-26',
 			approvalRef: 'msg-52',
 			actor: 'freebuff-26',
 			worker,
-			pages: makePages(
-				{ status: 200, html: loggedInListing() },
-				{ status: 200, html: messagesPage([{ messageId: '8f14e45f-ea2c-4c1a-9b7d-3c2a1b4c5d6e' }]) }
-			)
+			pages: makePages({ status: 200, html: loggedInListing() })
 		});
 
 		assert.equal(result.ok, true);
@@ -250,22 +250,22 @@ test('happy path: approved draft is filled, sent, then verified in the messages 
 		const events = h.ledger.auditEvents(h.id).map((event) => event.event);
 		assert.deepEqual(events, ['prepared', 'approved', 'send_started', 'send_clicked', 'sent', 'verified']);
 
-		// Same agent and one submit batch; the message text is passed as exact JSON.
-		assert.deepEqual([...new Set(calls.map((call) => call.agent))], ['freebuff-26']);
-		assert.equal(sends().length, 1);
-		assert.deepEqual(sends()[0].commands, buildSendCommands(LISTING_URL, MESSAGE));
-		assert.ok(sends()[0].commands.includes(`fill ${JSON.stringify(MESSAGE_FIELD_SELECTOR)} ${JSON.stringify(MESSAGE)}`));
-		assert.ok(sends()[0].commands.includes(`click ${JSON.stringify(SUBMIT_BUTTON_SELECTOR)}`));
-		const open = calls.find((call) => call.kind === 'open')!;
-		assert.deepEqual(open.commands, [`goto ${LISTING_URL}`, 'get text']);
-		const verify = calls.find((call) => call.kind === 'verify')!;
-		assert.equal(verify.commands[0], `goto ${MESSAGES_URL}`);
-		for (const call of calls) {
-			assert.ok(call.blocked.includes('captcha'));
-			for (const line of call.commands) {
-				assert.doesNotMatch(line, /s-anbieter-kontaktieren|X-CSRF|_csrf|csrf/i);
-				assert.doesNotMatch(line, /cookie/i);
-			}
+		// Exactly one worker batch, same agent, exact approved text, one tab.
+		assert.equal(calls.length, 1);
+		assert.equal(calls[0].agent, 'freebuff-26');
+		assert.deepEqual(calls[0].commands, buildSendCommands(LISTING_URL, MESSAGE));
+		assert.equal(calls[0].commands[0], `goto ${LISTING_URL}`);
+		assert.equal(calls[0].commands[1], 'click #viewad-contact-button');
+		assert.match(calls[0].commands[2], /^wait \d+$/);
+		assert.ok(calls[0].commands.includes(`fill ${JSON.stringify(MESSAGE_FIELD_SELECTOR)} ${JSON.stringify(MESSAGE)}`));
+		assert.ok(calls[0].commands.includes(`click ${JSON.stringify(SUBMIT_BUTTON_SELECTOR)}`));
+		assert.ok(calls[0].commands.includes(`goto ${MESSAGES_URL}`));
+		assert.equal(calls[0].commands.at(-1), PAGE_HTML_COMMAND);
+		assert.equal(calls[0].commands.filter((line) => line.startsWith('goto ')).length, 2);
+		assert.ok(calls[0].blocked.includes('captcha'));
+		for (const line of calls[0].commands) {
+			assert.doesNotMatch(line, /s-anbieter-kontaktieren|X-CSRF|_csrf|csrf/i);
+			assert.doesNotMatch(line, /cookie/i);
 		}
 		assert.ok(!auditJson(h.ledger, h.id).includes(SECRET_SENTINEL));
 	} finally {
@@ -276,35 +276,54 @@ test('happy path: approved draft is filled, sent, then verified in the messages 
 test('send click appears to succeed but the thread is missing: sent_unverified, no retry', async () => {
 	const h = seed();
 	try {
-		const { worker, calls, sends } = makeWorker();
+		const { worker, calls } = makeWorker({ messagesHtml: messagesPage([]) });
 		const error = await expectError(
 			() =>
 				runGuardedSend(h.ledger, h.id, {
 					agent: 'freebuff-26',
 					worker,
-					pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([]) })
+					pages: makePages({ status: 200, html: loggedInListing() })
 				}),
 			'sent_unverified'
 		);
 		assert.equal(error.details.state, 'sent_unverified');
 		assert.equal(h.ledger.get(h.id)!.state, 'sent_unverified');
-		assert.equal(sends().length, 1);
+		assert.equal(calls.length, 1);
 		const events = h.ledger.auditEvents(h.id).map((event) => event.event);
 		assert.deepEqual(events, ['prepared', 'approved', 'send_started', 'send_clicked', 'sent_unverified']);
 
 		// A second call is refused before any browser command.
-		const before = calls.length;
 		await expectError(
 			() =>
 				runGuardedSend(h.ledger, h.id, {
 					agent: 'freebuff-26',
 					worker,
-					pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([]) })
+					pages: makePages({ status: 200, html: loggedInListing() })
 				}),
 			'invalid_transition'
 		);
-		assert.equal(calls.length, before);
-		assert.equal(sends().length, 1);
+		assert.equal(calls.length, 1);
+	} finally {
+		h.cleanup();
+	}
+});
+
+test('missing messages-page HTML from the batch is sent_unverified', async () => {
+	const h = seed();
+	try {
+		const { worker, calls } = makeWorker({ messagesHtml: null });
+		const error = await expectError(
+			() =>
+				runGuardedSend(h.ledger, h.id, {
+					agent: 'freebuff-26',
+					worker,
+					pages: makePages({ status: 200, html: loggedInListing() })
+				}),
+			'sent_unverified'
+		);
+		assert.equal(error.details.reason, 'messages_html_missing');
+		assert.equal(calls.length, 1);
+		assert.equal(h.ledger.get(h.id)!.state, 'sent_unverified');
 	} finally {
 		h.cleanup();
 	}
@@ -313,16 +332,13 @@ test('send click appears to succeed but the thread is missing: sent_unverified, 
 test('thread with a different message text does not verify', async () => {
 	const h = seed();
 	try {
-		const { worker } = makeWorker();
+		const { worker } = makeWorker({ messagesHtml: messagesPage([{ message: `${MESSAGE}\nPS: anders` }]) });
 		await expectError(
 			() =>
 				runGuardedSend(h.ledger, h.id, {
 					agent: 'freebuff-26',
 					worker,
-					pages: makePages(
-						{ status: 200, html: loggedInListing() },
-						{ status: 200, html: messagesPage([{ message: `${MESSAGE}\nPS: anders` }]) }
-					)
+					pages: makePages({ status: 200, html: loggedInListing() })
 				}),
 			'sent_unverified'
 		);
@@ -342,7 +358,7 @@ test('unapproved, mismatched approval, wrong hash and duplicate send refuse befo
 				runGuardedSend(prepared.ledger, prepared.id, {
 					agent: 'freebuff-26',
 					worker,
-					pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([]) })
+					pages: makePages({ status: 200, html: loggedInListing() })
 				}),
 			'invalid_transition'
 		);
@@ -362,7 +378,7 @@ test('unapproved, mismatched approval, wrong hash and duplicate send refuse befo
 					agent: 'freebuff-26',
 					approvalRef: 'msg-99',
 					worker,
-					pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([]) })
+					pages: makePages({ status: 200, html: loggedInListing() })
 				}),
 			'approval_mismatch'
 		);
@@ -377,7 +393,7 @@ test('unapproved, mismatched approval, wrong hash and duplicate send refuse befo
 				runGuardedSend(approved.ledger, approved.id, {
 					agent: 'freebuff-26',
 					worker,
-					pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([]) })
+					pages: makePages({ status: 200, html: loggedInListing() })
 				}),
 			'approval_mismatch'
 		);
@@ -389,142 +405,133 @@ test('unapproved, mismatched approval, wrong hash and duplicate send refuse befo
 	// Duplicate send after a verified send never clicks again.
 	const done = seed();
 	try {
-		const { worker, calls, sends } = makeWorker();
+		const { worker, calls } = makeWorker();
 		await runGuardedSend(done.ledger, done.id, {
 			agent: 'freebuff-26',
 			worker,
-			pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([{}]) })
+			pages: makePages({ status: 200, html: loggedInListing() })
 		});
-		const before = calls.length;
+		assert.equal(calls.length, 1);
 		await expectError(
 			() =>
 				runGuardedSend(done.ledger, done.id, {
 					agent: 'freebuff-26',
 					worker,
-					pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([{}]) })
+					pages: makePages({ status: 200, html: loggedInListing() })
 				}),
 			'invalid_transition'
 		);
-		assert.equal(calls.length, before);
-		assert.equal(sends().length, 1);
+		assert.equal(calls.length, 1);
 	} finally {
 		done.cleanup();
 	}
 });
 
-test('logged-out listing or login wall: login_required, no click, state stays approved', async () => {
-	// Logged-out re-read page.
-	const loggedOut = seed();
+test('logged-out listing in logged-in mode: login_required, no browser batch, state stays approved', async () => {
+	const h = seed();
 	try {
 		const { worker, calls } = makeWorker();
 		const error = await expectError(
 			() =>
-				runGuardedSend(loggedOut.ledger, loggedOut.id, {
+				runGuardedSend(h.ledger, h.id, {
 					agent: 'freebuff-26',
 					worker,
-					pages: makePages({ status: 200, html: LISTING_FIXTURE }, { status: 200, html: messagesPage([]) })
+					pages: makePages({ status: 200, html: LISTING_FIXTURE })
 				}),
 			'login_required'
 		);
 		assert.equal(error.details.state, 'approved');
 		assert.equal(calls.length, 0);
-		assert.equal(loggedOut.ledger.get(loggedOut.id)!.state, 'approved');
-		const audit = loggedOut.ledger.auditEvents(loggedOut.id);
+		assert.equal(h.ledger.get(h.id)!.state, 'approved');
+		const audit = h.ledger.auditEvents(h.id);
 		assert.equal(audit.at(-1)?.event, 'login_required');
 	} finally {
-		loggedOut.cleanup();
-	}
-
-	// Page read says logged in, but the browser page shows a login wall.
-	const wall = seed();
-	try {
-		const { worker, calls, sends } = makeWorker({
-			open: { ok: true, output: 'Nachricht senden\nBitte melde dich an, um eine Nachricht zu senden.' }
-		});
-		await expectError(
-			() =>
-				runGuardedSend(wall.ledger, wall.id, {
-					agent: 'freebuff-26',
-					worker,
-					pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([]) })
-				}),
-			'login_required'
-		);
-		assert.equal(sends().length, 0);
-		assert.equal(wall.ledger.get(wall.id)!.state, 'approved');
-	} finally {
-		wall.cleanup();
+		h.cleanup();
 	}
 });
 
-test('captcha/check page: human_check_required, no click, no retry, audit event', async () => {
+test('public listing check mode: the batch contact-button click is the login gate', async () => {
+	// Public (logged-out) listing HTML has the login gate and no contact form;
+	// public mode still verifies liveness, ad id, city, poster and title and
+	// runs the one batch, where a logged-out contact button cannot be clicked.
+	const h = seed();
+	try {
+		const { worker, calls } = makeWorker();
+		const result = await runGuardedSend(h.ledger, h.id, {
+			agent: 'freebuff-26',
+			worker,
+			pages: makePages({ status: 200, html: LISTING_FIXTURE }),
+			listingCheck: 'public'
+		});
+		assert.equal(result.status, 'verified');
+		assert.equal(calls.length, 1);
+	} finally {
+		h.cleanup();
+	}
+
+	// Public listing gone: still stops before any browser batch.
+	const gone = seed();
+	try {
+		const { worker, calls } = makeWorker();
+		const error = await expectError(
+			() =>
+				runGuardedSend(gone.ledger, gone.id, {
+					agent: 'freebuff-26',
+					worker,
+					pages: makePages({ status: 200, html: `${LISTING_FIXTURE}<p>Diese Anzeige ist nicht mehr verfügbar.</p>` }),
+					listingCheck: 'public'
+				}),
+			'pre_send_check_failed'
+		);
+		assert.equal(error.details.check, 'listing_gone');
+		assert.equal(calls.length, 0);
+		assert.equal(gone.ledger.get(gone.id)!.state, 'failed');
+	} finally {
+		gone.cleanup();
+	}
+});
+
+test('captcha/check page in the send batch: human_check_required, sent_unverified, no retry', async () => {
 	const h = seed();
 	try {
 		const captchaUrl = 'https://www.kleinanzeigen.de/captcha.html';
-		const { worker, calls, sends } = makeWorker({
-			open: { ok: false, code: 'human_check_required', exitCode: 5, url: captchaUrl, title: 'CUBA human verification' }
+		const { worker, calls } = makeWorker({
+			result: { ok: false, code: 'human_check_required', exitCode: 5, url: captchaUrl, title: 'CUBA human verification' }
 		});
 		const error = await expectError(
 			() =>
 				runGuardedSend(h.ledger, h.id, {
 					agent: 'freebuff-26',
 					worker,
-					pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([]) })
+					pages: makePages({ status: 200, html: loggedInListing() })
 				}),
 			'human_check_required'
 		);
 		assert.equal(error.details.blockedUrl, captchaUrl);
 		assert.equal(error.details.pageTitle, 'CUBA human verification');
 		assert.equal(calls.length, 1);
-		assert.equal(sends().length, 0);
-		assert.equal(h.ledger.get(h.id)!.state, 'approved');
+		assert.equal(h.ledger.get(h.id)!.state, 'sent_unverified');
 		const human = h.ledger.auditEvents(h.id).filter((event) => event.event === 'human_check');
 		assert.equal(human.length, 1);
 		assert.equal(JSON.parse(human[0].metadata).blockedUrl, captchaUrl);
 		assert.equal(JSON.parse(human[0].metadata).pageTitle, 'CUBA human verification');
-	} finally {
-		h.cleanup();
-	}
 
-	// A check page that appears while filling or sending: terminal sent_unverified, no retry.
-	const afterClick = seed();
-	try {
-		const captchaUrl = 'https://www.kleinanzeigen.de/captcha.html';
-		const { worker, calls, sends } = makeWorker({
-			send: { ok: false, code: 'human_check_required', exitCode: 5, url: captchaUrl, title: 'CUBA human verification' }
-		});
-		const error = await expectError(
-			() =>
-				runGuardedSend(afterClick.ledger, afterClick.id, {
-					agent: 'freebuff-26',
-					worker,
-					pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([]) })
-				}),
-			'human_check_required'
-		);
-		assert.equal(error.details.blockedUrl, captchaUrl);
-		assert.equal(error.details.pageTitle, 'CUBA human verification');
-		assert.equal(afterClick.ledger.get(afterClick.id)!.state, 'sent_unverified');
-		assert.equal(sends().length, 1);
-		assert.equal(afterClick.ledger.auditEvents(afterClick.id).filter((event) => event.event === 'human_check').length, 1);
-		const before = calls.length;
 		await expectError(
 			() =>
-				runGuardedSend(afterClick.ledger, afterClick.id, {
+				runGuardedSend(h.ledger, h.id, {
 					agent: 'freebuff-26',
 					worker,
-					pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([]) })
+					pages: makePages({ status: 200, html: loggedInListing() })
 				}),
 			'invalid_transition'
 		);
-		assert.equal(calls.length, before);
-		assert.equal(sends().length, 1);
+		assert.equal(calls.length, 1);
 	} finally {
-		afterClick.cleanup();
+		h.cleanup();
 	}
 });
 
-test('listing gone, other city, wrong host and poster mismatch stop before any browser command', async () => {
+test('listing gone, other city, wrong host and poster mismatch stop before any browser batch', async () => {
 	const cases: Array<{
 		name: string;
 		check: string;
@@ -576,7 +583,7 @@ test('listing gone, other city, wrong host and poster mismatch stop before any b
 					runGuardedSend(h.ledger, h.id, {
 						agent: 'freebuff-26',
 						worker,
-						pages: makePages(entry.listing, { status: 200, html: messagesPage([]) })
+						pages: makePages(entry.listing)
 					}),
 				'pre_send_check_failed'
 			);
@@ -593,44 +600,23 @@ test('listing gone, other city, wrong host and poster mismatch stop before any b
 	}
 });
 
-test('worker error before send fails the request; error in the send batch is uncertain', async () => {
-	const openFail = seed();
+test('worker error in the send batch is uncertain: terminal sent_unverified, never failed', async () => {
+	const h = seed();
 	try {
-		const { worker, sends } = makeWorker({ open: { ok: false, code: 'tool_error', message: 'browser worker unavailable' } });
-		const error = await expectError(
-			() =>
-				runGuardedSend(openFail.ledger, openFail.id, {
-					agent: 'freebuff-26',
-					worker,
-					pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([]) })
-				}),
-			'send_failed'
-		);
-		assert.equal(error.details.state, 'failed');
-		assert.equal(sends().length, 0);
-		assert.equal(openFail.ledger.get(openFail.id)!.state, 'failed');
-	} finally {
-		openFail.cleanup();
-	}
-
-	// The worker closes its tab after each batch, so fill and click share one
-	// batch. An error there is uncertain: terminal sent_unverified, never failed.
-	const sendFail = seed();
-	try {
-		const { worker, sends } = makeWorker({ send: { ok: false, code: 'tool_error', message: 'type failed' } });
+		const { worker, calls } = makeWorker({ result: { ok: false, code: 'tool_error', message: 'type failed' } });
 		await expectError(
 			() =>
-				runGuardedSend(sendFail.ledger, sendFail.id, {
+				runGuardedSend(h.ledger, h.id, {
 					agent: 'freebuff-26',
 					worker,
-					pages: makePages({ status: 200, html: loggedInListing() }, { status: 200, html: messagesPage([]) })
+					pages: makePages({ status: 200, html: loggedInListing() })
 				}),
 			'sent_unverified'
 		);
-		assert.equal(sends().length, 1);
-		assert.equal(sendFail.ledger.get(sendFail.id)!.state, 'sent_unverified');
+		assert.equal(calls.length, 1);
+		assert.equal(h.ledger.get(h.id)!.state, 'sent_unverified');
 	} finally {
-		sendFail.cleanup();
+		h.cleanup();
 	}
 });
 
@@ -682,31 +668,65 @@ test('messages parser matches real messages-page markup and exact approved text'
 	assert.equal(verifyMessageInThreads('<html>Hallo</html>', input).reason, 'not_a_messages_page');
 });
 
-test('send batch matches the real Browser MCP command grammar against the fake daemon', async () => {
+test('one batch in one tab against the fake Browser MCP daemon: send, verify, one tab open and close', async () => {
 	const sandbox = makeSandbox();
 	let proc: Awaited<ReturnType<typeof startWorker>> | null = null;
+	const dir = mkdtempSync(join(tmpdir(), 'housing-send-daemon-'));
+	const ledger = new HousingLedger({ stateDir: join(dir, 'state') });
 	try {
-		proc = await startWorker(sandbox);
-		const commands = buildSendCommands(LISTING_URL, MESSAGE);
-		const ok = await runBrowserCommands('hermes', commands, { home: sandbox.home });
-		assert.equal(ok.ok, true, JSON.stringify(ok));
-		assert.equal(ok.tabId, '1');
+		const messagesFile = join(dir, 'messages.html');
+		writeFileSync(messagesFile, DEFAULT_MESSAGES, 'utf8');
+		proc = await startWorker(sandbox, {
+			FAKE_MCP_MESSAGES_HTML: messagesFile,
+			FAKE_MCP_FAST_WAITS: '1'
+		});
+
+		const prepared = ledger.prepare(
+			{
+				platform: 'kleinanzeigen',
+				listingUrl: LISTING_URL,
+				listingId: AD_ID,
+				recipientName: RECIPIENT,
+				purpose: 'mietangebot',
+				messageText: MESSAGE
+			},
+			{ actor: 'freebuff-26' }
+		);
+		const approved = ledger.approve(
+			prepared.request.id,
+			{ approvalRef: 'msg-52', approver: 'michael', messageSha256: prepared.request.message_sha256 },
+			{ actor: 'michael' }
+		);
+
+		const result = await runGuardedSend(ledger, approved.id, {
+			agent: 'freebuff-26',
+			actor: 'freebuff-26',
+			worker: createWorkerPort({ home: sandbox.home }),
+			pages: makePages({ status: 200, html: loggedInListing() })
+		});
+		assert.equal(result.status, 'verified');
+		assert.equal(result.messageId, '8f14e45f-ea2c-4c1a-9b7d-3c2a1b4c5d6e');
+		assert.equal(ledger.get(approved.id)!.state, 'verified');
 
 		const fake = readFakeState(sandbox);
 		assert.equal(fake.sentMessages.length, 1);
 		assert.equal(fake.sentMessages[0].message, MESSAGE);
 		assert.equal(fake.sentMessages[0].adUrl, LISTING_URL);
 		assert.equal(fake.tabs.length, 0);
+		assert.equal(fake.maxOpenTabs, 1);
+
 		const events = readLog(sandbox).map((entry) => entry.event);
-		assert.ok(events.includes('form_fill'));
-		assert.ok(events.includes('form_submit_click'));
 		assert.equal(events.filter((event) => event === 'tab_open').length, 1);
 		assert.equal(events.filter((event) => event === 'tab_close').length, 1);
+		assert.ok(events.includes('form_open'));
+		assert.ok(events.includes('form_fill'));
+		assert.ok(events.includes('form_submit_click'));
+		assert.ok(events.includes('navigate'));
 
 		// The old synthetic `type <selector> <text>` form is rejected, as the
 		// real daemon rejects more than one argument for `type`.
 		const oldSyntax = await runBrowserCommands(
-			'hermes',
+			'freebuff-26',
 			[`goto ${LISTING_URL}`, 'click #viewad-contact-button', `type ${MESSAGE_FIELD_SELECTOR} ${JSON.stringify(MESSAGE)}`],
 			{ home: sandbox.home }
 		);
@@ -714,6 +734,8 @@ test('send batch matches the real Browser MCP command grammar against the fake d
 		assert.equal(readFakeState(sandbox).sentMessages.length, 1);
 	} finally {
 		await stopWorkerProc(proc);
+		ledger.close();
+		rmSync(dir, { recursive: true, force: true });
 		cleanupSandbox(sandbox);
 	}
 });
