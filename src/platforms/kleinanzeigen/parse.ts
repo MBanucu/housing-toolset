@@ -199,7 +199,8 @@ export function parseListingHtml(html: string): ListingPageResult {
     availableFrom: description ? parseAvailableFrom(description) : null,
     isLoggedIn: /\bisLoggedIn\s*:\s*true\b/.test(html),
     hasLoginGate: /id="viewad-contact-button-login"/i.test(html),
-    hasContactForm: /id="viewad-contact-modal-form"/i.test(html),
+    hasContactForm:
+      /id="viewad-contact-modal-form"/i.test(html) || /id="viewad-contact-button"/i.test(html),
     hasCsrfMeta: /<meta[^>]*name="_csrf"[^>]*>/i.test(html),
   };
 }

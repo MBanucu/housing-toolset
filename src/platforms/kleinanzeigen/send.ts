@@ -5,8 +5,10 @@
 // or any other internal endpoint, never reads CSRF values or cookies, and
 // never logs secrets. Every state change goes through the SQLite ledger.
 //
-// Live sending stays blocked until this path is reviewed and verified against
-// a real logged-in session. Tests use an injected worker port and saved HTML.
+// The contact button, dialog field and send button selectors below were
+// checked read-only against the real logged-in page on 2026-12-30. Live
+// sending still stays blocked in the CLI/MCP until Michael gives the go-ahead.
+// Tests use an injected worker port and saved HTML.
 
 import { HousingToolsetError } from '../../core/errors.ts';
 import { sha256Hex, type HousingLedger, type RequestRecord } from '../../core/ledger.ts';
@@ -18,8 +20,12 @@ import { tryParseListingUrl } from './url.ts';
 
 export const MESSAGES_URL = 'https://www.kleinanzeigen.de/m-nachrichten.html';
 export const CONTACT_BUTTON_SELECTOR = '#viewad-contact-button';
-export const MESSAGE_FIELD_SELECTOR = '#viewad-contact-message';
-export const SUBMIT_BUTTON_SELECTOR = '#viewad-contact-submit';
+// The contact form opens in a native <dialog aria-modal="true"> with a
+// textarea and a "Nachricht senden" button. The field and button have no
+// stable ids; scope to the open dialog. These selectors contain spaces, so
+// commands quote them as targets.
+export const MESSAGE_FIELD_SELECTOR = 'dialog[aria-modal=true] textarea';
+export const SUBMIT_BUTTON_SELECTOR = 'dialog[aria-modal=true] .flex.justify-end.mt-large button';
 
 // URL fragments that mean a bot check is waiting in Chrome. The worker stops
 // the batch, keeps the single tab open and returns human_check_required.
@@ -88,8 +94,8 @@ export function buildSendCommands(listingUrl: string, messageText: string): stri
   return [
     `goto ${listingUrl}`,
     `click ${CONTACT_BUTTON_SELECTOR}`,
-    `type ${MESSAGE_FIELD_SELECTOR} ${JSON.stringify(messageText)}`,
-    `click ${SUBMIT_BUTTON_SELECTOR}`
+    `fill ${JSON.stringify(MESSAGE_FIELD_SELECTOR)} ${JSON.stringify(messageText)}`,
+    `click ${JSON.stringify(SUBMIT_BUTTON_SELECTOR)}`
   ];
 }
 
@@ -304,12 +310,7 @@ export async function runGuardedSend(
   //    closes it afterwards, so the fill and the click run in the same batch.
   //    From the first command of this batch on, the outcome is uncertain unless
   //    the thread is verified in the platform's own messages page.
-  const send = await runWorker(options.worker, options.agent, [
-    `goto ${ref.url}`,
-    `click ${CONTACT_BUTTON_SELECTOR}`,
-    `type ${MESSAGE_FIELD_SELECTOR} ${JSON.stringify(record.message_text)}`,
-    `click ${SUBMIT_BUTTON_SELECTOR}`
-  ]);
+  const send = await runWorker(options.worker, options.agent, buildSendCommands(ref.url, record.message_text));
   if (send.code === 'human_check_required') {
     pauseForHuman(ledger, record, send, ref.url, 'send_batch', actor);
     ledger.markSentUnverified(record.id, {

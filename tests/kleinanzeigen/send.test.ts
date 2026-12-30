@@ -10,9 +10,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { HousingToolsetError, isHousingToolsetError } from '../../src/core/errors.ts';
 import { HousingLedger, type RequestRecord } from '../../src/core/ledger.ts';
+import { runBrowserCommands } from '../../src/browser/client.ts';
+import { cleanupSandbox, makeSandbox, readFakeState, readLog, startWorker, stopWorkerProc } from '../browser/helpers.ts';
 import { verifyMessageInThreads } from '../../src/platforms/kleinanzeigen/messages.ts';
 import {
 	MESSAGES_URL,
+	MESSAGE_FIELD_SELECTOR,
+	SUBMIT_BUTTON_SELECTOR,
 	buildSendCommands,
 	runGuardedSend,
 	type PageReadResult,
@@ -23,6 +27,7 @@ import {
 
 const ROOT = join(import.meta.dirname, '..', '..');
 const LISTING_FIXTURE = readFileSync(join(ROOT, 'fixtures', 'kleinanzeigen', 'listing.html'), 'utf8');
+const MESSAGES_FIXTURE = readFileSync(join(ROOT, 'fixtures', 'kleinanzeigen', 'messages-logged-in.html'), 'utf8');
 const LISTING_URL = 'https://www.kleinanzeigen.de/s-anzeige/moebliertes-wg-zimmer/3607062728-199-9187';
 const AD_ID = '3607062728';
 const RECIPIENT = 'S.B';
@@ -58,24 +63,67 @@ function messageHtml(text: string): string {
 	return escapeHtml(text).replace(/\n/g, '<br>');
 }
 
-function messagesPage(
-	threads: Array<{ recipient?: string; title?: string; message?: string; direction?: string; conversationId?: string; messageId?: string; threadUrl?: string }>
-): string {
+type ThreadSpec = {
+	recipient?: string;
+	title?: string;
+	message?: string;
+	direction?: string;
+	messageId?: string;
+};
+
+// Sanitized test markup following the real logged-in messages page observed
+// on 2026-12-30: conversation list articles, a selected conversation wrapper
+// with the ad title in its header, and MessageList entries with a message-id
+// test id and an OUTBOUND/INBOUND bubble test id. No account data is present.
+function messagesPage(threads: ThreadSpec[]): string {
 	const items = threads
-		.map((thread, index) => {
-			const conv = thread.conversationId ?? `conv-${String(index + 1).padStart(4, '0')}`;
-			const msgId = thread.messageId ?? `msg-${String(index + 1).padStart(4, '0')}`;
-			const url = thread.threadUrl ?? `https://www.kleinanzeigen.de/m-nachrichten.html?conversationId=${conv}`;
-			return `<li class="message-thread" data-conversation-id="${conv}" data-thread-url="${url}">
-  <span class="message-thread--poster">${escapeHtml(thread.recipient ?? RECIPIENT)}</span>
-  <span class="message-thread--ad-title">${escapeHtml(thread.title ?? LISTING_TITLE)}</span>
-  <div class="message-thread--messages">
-    <div class="message-item" data-message-id="${msgId}" data-direction="${thread.direction ?? 'outgoing'}">${messageHtml(thread.message ?? MESSAGE)}</div>
-  </div>
-</li>`;
+		.map((thread) => {
+			const recipient = escapeHtml(thread.recipient ?? RECIPIENT);
+			const title = escapeHtml(thread.title ?? LISTING_TITLE);
+			return `<article class="jsx-1828026546 ConversationListItem ConversationListItem--Grid hover:bg-primaryContainer">
+				<div class="jsx-1828026546 ml-xsmall mr-medium max-w-[56px] shrink-0 grow basis-[56px]"><div class="jsx-1828026546 AdImage">${escapeHtml((thread.recipient ?? RECIPIENT).slice(0, 1))}</div></div>
+				<div class="jsx-1828026546 min-w-none shrink grow basis-auto">
+					<div><span>${recipient}</span> <span>Heute 7:52</span></div>
+					<div>${title}</div>
+					<div>Guten Tag, ich interessiere mich für Ihre Anzeige …</div>
+				</div>
+			</article>`;
 		})
 		.join('\n');
-	return `<html><head><title>Nachrichten</title></head><body><ul id="message-threads">${items}</ul></body></html>`;
+	const main = threads[0];
+	if (!main) {
+		return `<!doctype html><html><head><title>Kleinanzeigen | Meine Nachrichten</title></head><body>
+		<div id="conversation-list" data-testid="conversation-list"><div class="ConversationByDateList"></div></div>
+		<div data-testid="conversation-wrapper" class="relative h-full bg-surfaceSubdued"></div>
+		</body></html>`;
+	}
+	const title = escapeHtml(main.title ?? LISTING_TITLE);
+	const messageId = main.messageId ?? '00000000-0000-4000-8000-000000000001';
+	const bubbleTestId = main.direction === 'incoming' ? 'INBOUND' : 'OUTBOUND';
+	return `<!doctype html><html><head><title>Kleinanzeigen | Meine Nachrichten</title></head><body>
+	<div id="conversation-list" data-testid="conversation-list" class="h-full w-full max-w-[422px] overflow-y-scroll">
+		<div class="infinite-scroll-component__outerdiv"><div class="infinite-scroll-component "><div class="ConversationByDateList">${items}</div></div></div>
+	</div>
+	<div data-testid="conversation-wrapper" class="relative h-full bg-surfaceSubdued">
+		<div class="flex h-full flex-col"><div>
+			<header class="flex items-center justify-between border-0 border-b border-solid">
+				<div class="mx-xsmall shrink-0 grow basis-[240px] overflow-y-visible truncate"><a class="" href="https://www.kleinanzeigen.de/s-anzeige/example">${title}</a></div>
+				<div class="flex items-center gap-medium"><div class="DropdownMenu"></div></div>
+			</header>
+			<div class="flex-auto overflow-y-scroll">
+				<article class="m-xsmall overflow-hidden rounded-medium border border-solid"><h2 class="sr-only">Sicherheitshinweis</h2></article>
+				<div class="m-xsmall text-right text-onSurfaceSubdued">Automatische Nachricht</div>
+				<ul class="jsx-2051974529 MessageList">
+					<li data-testid="${messageId}">
+						<div class="my-xsmall mb-medium flex first:mt-none justify-end">
+							<div data-testid="${bubbleTestId}" class="overflow-hidden bg-primary text-onPrimary">${messageHtml(main.message ?? MESSAGE)}</div>
+						</div>
+					</li>
+				</ul>
+			</div>
+		</div></div>
+	</div>
+	</body></html>`;
 }
 
 type BatchKind = 'open' | 'send' | 'verify' | 'other';
@@ -181,22 +229,22 @@ test('happy path: approved draft is filled, sent, then verified in the messages 
 			worker,
 			pages: makePages(
 				{ status: 200, html: loggedInListing() },
-				{ status: 200, html: messagesPage([{ conversationId: 'conv-0007', messageId: 'msg-0042' }]) }
+				{ status: 200, html: messagesPage([{ messageId: '8f14e45f-ea2c-4c1a-9b7d-3c2a1b4c5d6e' }]) }
 			)
 		});
 
 		assert.equal(result.ok, true);
 		assert.equal(result.status, 'verified');
-		assert.equal(result.threadUrl, 'https://www.kleinanzeigen.de/m-nachrichten.html?conversationId=conv-0007');
-		assert.equal(result.conversationId, 'conv-0007');
-		assert.equal(result.messageId, 'msg-0042');
+		assert.equal(result.threadUrl, MESSAGES_URL);
+		assert.equal(result.conversationId, null);
+		assert.equal(result.messageId, '8f14e45f-ea2c-4c1a-9b7d-3c2a1b4c5d6e');
 		assert.equal(result.title, LISTING_TITLE);
 
 		const record = h.ledger.get(h.id)!;
 		assert.equal(record.state, 'verified');
 		assert.equal(record.verified_thread_url, result.threadUrl);
-		assert.equal(record.conversation_id, 'conv-0007');
-		assert.equal(record.platform_message_id, 'msg-0042');
+		assert.equal(record.conversation_id, null);
+		assert.equal(record.platform_message_id, '8f14e45f-ea2c-4c1a-9b7d-3c2a1b4c5d6e');
 		assert.ok(record.sent_at);
 
 		const events = h.ledger.auditEvents(h.id).map((event) => event.event);
@@ -206,7 +254,8 @@ test('happy path: approved draft is filled, sent, then verified in the messages 
 		assert.deepEqual([...new Set(calls.map((call) => call.agent))], ['freebuff-26']);
 		assert.equal(sends().length, 1);
 		assert.deepEqual(sends()[0].commands, buildSendCommands(LISTING_URL, MESSAGE));
-		assert.ok(sends()[0].commands.includes(`type #viewad-contact-message ${JSON.stringify(MESSAGE)}`));
+		assert.ok(sends()[0].commands.includes(`fill ${JSON.stringify(MESSAGE_FIELD_SELECTOR)} ${JSON.stringify(MESSAGE)}`));
+		assert.ok(sends()[0].commands.includes(`click ${JSON.stringify(SUBMIT_BUTTON_SELECTOR)}`));
 		const open = calls.find((call) => call.kind === 'open')!;
 		assert.deepEqual(open.commands, [`goto ${LISTING_URL}`, 'get text']);
 		const verify = calls.find((call) => call.kind === 'verify')!;
@@ -585,16 +634,19 @@ test('worker error before send fails the request; error in the send batch is unc
 	}
 });
 
-test('messages parser matches recipient, title and exact text and rejects other hosts', () => {
+test('messages parser matches real messages-page markup and exact approved text', () => {
 	const input = { recipientName: RECIPIENT, listingTitle: LISTING_TITLE, messageText: MESSAGE };
-	const found = verifyMessageInThreads(
-		messagesPage([{ conversationId: 'conv-0001', messageId: 'msg-0002' }]),
-		input
-	);
+	const messageId = '8f14e45f-ea2c-4c1a-9b7d-3c2a1b4c5d6e';
+	const found = verifyMessageInThreads(messagesPage([{ messageId }]), input);
 	assert.equal(found.found, true);
-	assert.equal(found.threadUrl, 'https://www.kleinanzeigen.de/m-nachrichten.html?conversationId=conv-0001');
-	assert.equal(found.conversationId, 'conv-0001');
-	assert.equal(found.messageId, 'msg-0002');
+	assert.equal(found.threadUrl, MESSAGES_URL);
+	assert.equal(found.conversationId, null);
+	assert.equal(found.messageId, messageId);
+
+	const fromFixture = verifyMessageInThreads(MESSAGES_FIXTURE, input);
+	assert.equal(fromFixture.found, true);
+	assert.equal(fromFixture.threadUrl, MESSAGES_URL);
+	assert.equal(fromFixture.messageId, messageId);
 
 	const otherRecipient = verifyMessageInThreads(messagesPage([{ recipient: 'A.B' }]), input);
 	assert.equal(otherRecipient.found, false);
@@ -606,16 +658,62 @@ test('messages parser matches recipient, title and exact text and rejects other 
 
 	const incoming = verifyMessageInThreads(messagesPage([{ direction: 'incoming' }]), input);
 	assert.equal(incoming.found, false);
+	assert.equal(incoming.reason, 'message_text_not_found');
 
-	const badHost = verifyMessageInThreads(
-		messagesPage([{ threadUrl: 'https://evil.example/m-nachrichten.html?conversationId=conv-0001' }]).replace(
-			'data-conversation-id="conv-0001"',
-			'data-conversation-id=""'
-		),
+	const changedText = verifyMessageInThreads(messagesPage([{ message: `${MESSAGE}\nPS: Bitte um Rückruf.` }]), input);
+	assert.equal(changedText.found, false);
+	assert.equal(changedText.reason, 'message_text_not_found');
+
+	const earlierOutbound = verifyMessageInThreads(
+		messagesPage([{ message: 'Guten Tag, ist das Zimmer noch frei?' }]),
 		input
 	);
-	assert.equal(badHost.found, false);
+	assert.equal(earlierOutbound.found, false);
+	assert.equal(earlierOutbound.reason, 'message_text_not_found');
+
+	const noWrapper = verifyMessageInThreads(
+		messagesPage([{}]).replace('data-testid="conversation-wrapper"', 'data-testid="other-wrapper"'),
+		input
+	);
+	assert.equal(noWrapper.found, false);
+	assert.equal(noWrapper.reason, 'listing_title_not_found');
 
 	assert.equal(verifyMessageInThreads('', input).reason, 'empty_page');
 	assert.equal(verifyMessageInThreads('<html>Hallo</html>', input).reason, 'not_a_messages_page');
+});
+
+test('send batch matches the real Browser MCP command grammar against the fake daemon', async () => {
+	const sandbox = makeSandbox();
+	let proc: Awaited<ReturnType<typeof startWorker>> | null = null;
+	try {
+		proc = await startWorker(sandbox);
+		const commands = buildSendCommands(LISTING_URL, MESSAGE);
+		const ok = await runBrowserCommands('hermes', commands, { home: sandbox.home });
+		assert.equal(ok.ok, true, JSON.stringify(ok));
+		assert.equal(ok.tabId, '1');
+
+		const fake = readFakeState(sandbox);
+		assert.equal(fake.sentMessages.length, 1);
+		assert.equal(fake.sentMessages[0].message, MESSAGE);
+		assert.equal(fake.sentMessages[0].adUrl, LISTING_URL);
+		assert.equal(fake.tabs.length, 0);
+		const events = readLog(sandbox).map((entry) => entry.event);
+		assert.ok(events.includes('form_fill'));
+		assert.ok(events.includes('form_submit_click'));
+		assert.equal(events.filter((event) => event === 'tab_open').length, 1);
+		assert.equal(events.filter((event) => event === 'tab_close').length, 1);
+
+		// The old synthetic `type <selector> <text>` form is rejected, as the
+		// real daemon rejects more than one argument for `type`.
+		const oldSyntax = await runBrowserCommands(
+			'hermes',
+			[`goto ${LISTING_URL}`, 'click #viewad-contact-button', `type ${MESSAGE_FIELD_SELECTOR} ${JSON.stringify(MESSAGE)}`],
+			{ home: sandbox.home }
+		);
+		assert.equal(oldSyntax.ok, false);
+		assert.equal(readFakeState(sandbox).sentMessages.length, 1);
+	} finally {
+		await stopWorkerProc(proc);
+		cleanupSandbox(sandbox);
+	}
 });

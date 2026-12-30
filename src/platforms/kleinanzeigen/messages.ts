@@ -1,12 +1,17 @@
 // Post-send verification parser for the Kleinanzeigen messages page
 // (`https://www.kleinanzeigen.de/m-nachrichten.html`).
 //
-// The real page markup for a logged-in account has not been observed yet:
-// this parser reads the synthetic structure documented in
-// `fixtures/kleinanzeigen/README.md` and must be checked against a real
-// logged-in page before live sending is enabled. It never reads tokens,
-// cookies or account data; it only matches the recipient, the ad title and
-// the exact approved message text.
+// The markup was checked read-only against Michael's logged-in page on
+// 2026-12-30. The real page renders the conversation list with
+// `article.ConversationListItem`, the selected conversation inside
+// `div[data-testid="conversation-wrapper"]` with its ad title in a
+// `<header>` and messages in `ul.MessageList` as
+// `li[data-testid="<message-id>"]` containing
+// `div[data-testid="OUTBOUND"]` for our sent messages. There is no per-thread
+// URL and no conversation id in the DOM; the thread URL is the messages page
+// itself and the message id is the `li` test id. The parser never reads
+// tokens, cookies or account data; it only matches the recipient, ad title
+// and exact approved message text.
 
 import { decodeEntities, parseAttribute } from './text.ts';
 
@@ -24,8 +29,8 @@ export interface MessagesVerificationResult {
   reason: string | null;
 }
 
-const ALLOWED_THREAD_HOSTS = new Set(['kleinanzeigen.de', 'www.kleinanzeigen.de', 'm.kleinanzeigen.de']);
-const MESSAGES_PATH = '/m-nachrichten.html';
+const MESSAGES_URL = 'https://www.kleinanzeigen.de/m-nachrichten.html';
+const MESSAGE_ID_PATTERN = /^[A-Za-z0-9_-]{1,100}$/;
 
 function normalizeSpace(value: string): string {
   return value.replace(/\s+/g, ' ').trim();
@@ -35,40 +40,66 @@ function normalizeName(value: string): string {
   return normalizeSpace(value).toLowerCase();
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function stripHtmlText(html: string): string {
+  return decodeEntities(
+    html
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/(p|div|li|blockquote|h[1-6])>/gi, '\n')
+      .replace(/<[^>]*>/g, ' ')
+  ).replace(/\u00a0/g, ' ');
+}
+
 function messageHtmlToText(html: string): string {
   const withBreaks = html
     .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(p|div)>/gi, '\n')
+    .replace(/<\/(p|div|li|blockquote)>/gi, '\n')
     .replace(/<[^>]*>/g, '');
-  return decodeEntities(withBreaks).replace(/\r\n/g, '\n').replace(/[ \t]+\n/g, '\n').trim();
+  return decodeEntities(withBreaks)
+    .replace(/\u00a0/g, ' ')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+$/g, ''))
+    .join('\n')
+    .trim();
 }
 
-function isValidThreadUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    return (
-      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
-      ALLOWED_THREAD_HOSTS.has(parsed.hostname.toLowerCase()) &&
-      parsed.pathname === MESSAGES_PATH
-    );
-  } catch {
-    return false;
-  }
+function normalizeMessage(value: string): string {
+  return value
+    .replace(/\u00a0/g, ' ')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+$/g, ''))
+    .join('\n')
+    .trim();
 }
 
-function resolveThreadUrl(raw: string | null, conversationId: string | null): string | null {
-  if (raw) {
-    let absolute: string;
-    try {
-      absolute = new URL(raw, 'https://www.kleinanzeigen.de').toString();
-    } catch {
-      return null;
+/**
+ * Return the inner HTML of the first `<tagName ... data-testid="value">`
+ * element, balancing nested tags of the same name. The saved page and test
+ * fixtures are well-formed HTML, so a small scanner is enough.
+ */
+function extractByTestId(html: string, tagName: string, testId: string): string | null {
+  const openRe = new RegExp(`<${tagName}\\b[^>]*\\bdata-testid="${escapeRegExp(testId)}"[^>]*>`, 'i');
+  const open = openRe.exec(html);
+  if (!open) return null;
+  const start = open.index + open[0].length;
+  if (/\/>\s*$/.test(open[0])) return '';
+  let depth = 1;
+  const tagRe = new RegExp(`<\\/?${tagName}\\b[^>]*>`, 'gi');
+  tagRe.lastIndex = start;
+  let match: RegExpExecArray | null;
+  while ((match = tagRe.exec(html)) !== null) {
+    const tag = match[0];
+    if (/^<\//.test(tag)) {
+      depth -= 1;
+      if (depth === 0) return html.slice(start, match.index);
+    } else if (!/\/>\s*$/.test(tag)) {
+      depth += 1;
     }
-    if (isValidThreadUrl(absolute)) return absolute;
-  }
-  if (conversationId && /^[A-Za-z0-9_-]{1,100}$/.test(conversationId)) {
-    const url = `https://www.kleinanzeigen.de${MESSAGES_PATH}?conversationId=${encodeURIComponent(conversationId)}`;
-    return isValidThreadUrl(url) ? url : null;
   }
   return null;
 }
@@ -87,60 +118,69 @@ export function verifyMessageInThreads(
   });
 
   if (typeof html !== 'string' || html.trim() === '') return missing('empty_page');
-  if (!/Nachrichten|message-thread/i.test(html)) return missing('not_a_messages_page');
+  if (!/Nachrichten|MessageList|conversation-list|conversation-wrapper/i.test(html)) {
+    return missing('not_a_messages_page');
+  }
 
-  const wantedMessage = input.messageText.replace(/\r\n/g, '\n').trim();
+  const wantedMessage = normalizeMessage(input.messageText);
   const wantedRecipient = normalizeName(input.recipientName);
   const wantedTitle = normalizeSpace(input.listingTitle);
   if (!wantedMessage || !wantedRecipient || !wantedTitle) return missing('incomplete_draft');
 
-  const threadRe = /<li\b([^>]*\bclass="[^"]*\bmessage-thread\b[^"]*"[^>]*)>([\s\S]*?)<\/li>/gi;
-  let thread: RegExpExecArray | null;
+  // Recipient: the real conversation list renders each thread as
+  // `<article class="... ConversationListItem ...">` with the poster name in
+  // its text. Match the same recipient somewhere in the conversation list.
+  const listHtml = extractByTestId(html, 'div', 'conversation-list') ?? html;
+  const itemRe = /<article\b([^>]*)>([\s\S]*?)<\/article>/gi;
+  let item: RegExpExecArray | null;
   let sawRecipient = false;
-  let sawTitle = false;
-  let sawMessage = false;
+  while ((item = itemRe.exec(listHtml)) !== null) {
+    const attrs = `<article ${item[1]}>`;
+    const className = parseAttribute(attrs, 'class') ?? '';
+    if (!/\bConversationListItem\b/i.test(className)) continue;
+    const itemText = normalizeName(stripHtmlText(item[2]));
+    if (itemText.includes(wantedRecipient)) {
+      sawRecipient = true;
+      break;
+    }
+  }
+  if (!sawRecipient) return missing('recipient_not_found');
 
-  while ((thread = threadRe.exec(html)) !== null) {
-    const attrs = `<li ${thread[1]}>`;
-    const body = thread[2];
-    const conversationId = parseAttribute(attrs, 'data-conversation-id');
-    const threadUrl = resolveThreadUrl(parseAttribute(attrs, 'data-thread-url'), conversationId);
-    if (!threadUrl) continue;
+  // Selected conversation: the wrapper's header carries the ad title and its
+  // MessageList carries the message bubbles.
+  const wrapper = extractByTestId(html, 'div', 'conversation-wrapper');
+  if (!wrapper) return missing('listing_title_not_found');
+  const headerMatch = wrapper.match(/<header\b[^>]*>([\s\S]*?)<\/header>/i);
+  const headerText = normalizeSpace(stripHtmlText(headerMatch?.[1] ?? ''));
+  if (!headerText.includes(wantedTitle)) {
+    return missing('listing_title_not_found');
+  }
 
-    const posterMatch = body.match(/<span\b[^>]*\bclass="[^"]*\bmessage-thread--poster\b[^"]*"[^>]*>([\s\S]*?)<\/span>/i);
-    const titleMatch = body.match(/<span\b[^>]*\bclass="[^"]*\bmessage-thread--ad-title\b[^"]*"[^>]*>([\s\S]*?)<\/span>/i);
-    const poster = posterMatch ? normalizeName(decodeEntities(posterMatch[1].replace(/<[^>]*>/g, ''))) : '';
-    const title = titleMatch ? normalizeSpace(decodeEntities(titleMatch[1].replace(/<[^>]*>/g, ''))) : '';
-
-    if (poster !== wantedRecipient) continue;
-    sawRecipient = true;
-    if (title !== wantedTitle) continue;
-    sawTitle = true;
-
-    const messageRe =
-      /<div\b([^>]*\bclass="[^"]*\bmessage-item\b[^"]*"[^>]*)>([\s\S]*?)<\/div>/gi;
-    let message: RegExpExecArray | null;
-    while ((message = messageRe.exec(body)) !== null) {
-      const messageAttrs = `<div ${message[1]}>`;
-      if (parseAttribute(messageAttrs, 'data-direction') === 'incoming') continue;
-      const text = messageHtmlToText(message[2]);
-      if (text !== wantedMessage) continue;
-      sawMessage = true;
+  // Find an outbound message bubble with the exact approved text. Incoming
+  // bubbles use a different test id (INBOUND) and are ignored.
+  const listRe = /<ul\b([^>]*)>([\s\S]*?)<\/ul>/gi;
+  let messageList: RegExpExecArray | null;
+  while ((messageList = listRe.exec(wrapper)) !== null) {
+    const listAttrs = `<ul ${messageList[1]}>`;
+    const listClass = parseAttribute(listAttrs, 'class') ?? '';
+    if (!/\bMessageList\b/i.test(listClass)) continue;
+    const entryRe = /<li\b([^>]*)>([\s\S]*?)<\/li>/gi;
+    let entry: RegExpExecArray | null;
+    while ((entry = entryRe.exec(messageList[2])) !== null) {
+      const entryAttrs = `<li ${entry[1]}>`;
+      const messageId = parseAttribute(entryAttrs, 'data-testid');
+      const outbound = extractByTestId(entry[2], 'div', 'OUTBOUND');
+      if (outbound === null) continue;
+      if (messageHtmlToText(outbound) !== wantedMessage) continue;
       return {
         found: true,
-        threadUrl,
-        conversationId: conversationId && /^[A-Za-z0-9_-]{1,100}$/.test(conversationId) ? conversationId : null,
-        messageId: (() => {
-          const id = parseAttribute(messageAttrs, 'data-message-id');
-          return id && /^[A-Za-z0-9_-]{1,100}$/.test(id) ? id : null;
-        })(),
+        threadUrl: MESSAGES_URL,
+        conversationId: null,
+        messageId: messageId && MESSAGE_ID_PATTERN.test(messageId) ? messageId : null,
         reason: null
       };
     }
   }
 
-  if (!sawRecipient) return missing('recipient_not_found');
-  if (!sawTitle) return missing('listing_title_not_found');
-  if (!sawMessage) return missing('message_text_not_found');
-  return missing('thread_not_found');
+  return missing('message_text_not_found');
 }

@@ -102,6 +102,17 @@ test('login-gate, contact-form and CSRF flag variations on synthetic HTML', () =
   assert.equal(loggedInWithForm.adId, '1234567890');
   assert.equal(loggedInWithForm.adType, 'commercial');
 
+  // The real logged-in listing checked on 2026-12-30 has the contact button
+  // with id viewad-contact-button and no id viewad-contact-modal-form.
+  const loggedInLive = parseListingHtml(`
+    <html><head><title>WG-Zimmer in Karlsruhe | kleinanzeigen.de</title></head><body>
+    <button id="viewad-contact-button" type="button">Nachricht schreiben</button>
+    <script>window.__KA_LOGIN_STATE__ = { isLoggedIn: true };</script>
+    </body></html>`);
+  assert.equal(loggedInLive.isLoggedIn, true);
+  assert.equal(loggedInLive.hasLoginGate, false);
+  assert.equal(loggedInLive.hasContactForm, true);
+
   const loggedOutNoForm = parseListingHtml(`
     <html><head><title>WG-Zimmer in Karlsruhe | kleinanzeigen.de</title></head><body>
     <button id="viewad-contact-button-login" type="button">Nachricht senden</button>
