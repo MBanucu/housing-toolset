@@ -105,9 +105,11 @@ The filter step needs at least two distinct models that can actually admit a
 session. Do not hard-code which models are free or bound: occupancy changes
 over time (Nemotron and Beam may be held by agents today and freed tomorrow).
 
-- Exclude only the three hour-costing DeepSeek models: `deepseek/deepseek-v4-flash-fast`,
-  `deepseek/deepseek-v4-flash`, and the efficient preset of the latter. Every other
-  model is a candidate, including models currently held by agents.
+- Exclude only the three hour-costing DeepSeek models. Both provider slugs
+  (`deepseek/...`) and the live compiled catalog keys `m-096e75164d`
+  (DeepSeek V4.1 Flash Fast), `m-8db1ccbba6` (DeepSeek V4.1 Flash) and
+  `m-61c26317cc` (DeepSeek V4.1 Flash Efficient) count as excluded. Every other
+  available model is a candidate, including models currently held by agents.
 - Probe candidates one at a time. For each candidate, launch a Freebuff session on
   that model and send the filter prompt (or a small preflight prompt). The
   `purchase_in_use` event does not fire on launch alone; it fires when the first
@@ -122,3 +124,38 @@ over time (Nemotron and Beam may be held by agents today and freed tomorrow).
 - The decision logic lives in `src/core/model-filter-pool.ts`
   (`candidateModels`, `autoSelectFilterModels`); the probe itself is operational
   and is performed by the agent following this procedure.
+
+## Live auto search
+
+Run the read-only live auto search with the installed Freebuff binary:
+
+```sh
+node src/auto-search-cli.ts            # readable summary
+node src/auto-search-cli.ts --json     # machine-readable report
+node src/auto-search-cli.ts --out report.json
+```
+
+It fetches the configured Karlsruhe search pages (`src/core/housing-search-config.ts`:
+WG-Gesucht rooms and Kleinanzeigen flats, Stadtkreis Karlsruhe only), applies the
+hard filter and known-listing dedup from `applications.sqlite` and `ledger.sqlite`,
+reads the live Freebuff catalog, probes available non-DeepSeek models through the
+real lifecycle socket (tmux PTY, Esc on `purchase_in_use`, never Enter), fetches
+each new listing's full text, and runs the model filter with the selected models.
+Each filter session receives its task and criteria in an `AGENTS.md` file in its
+work directory, and the housing offer text is sent directly as the prompt. Each
+model writes `output.json`; a candidate is `passed` only when every selected
+model passes it unflagged. Everything else is flagged with reasons for review.
+The search never drafts, sends, signs or modifies the ledger.
+
+Live pieces: `src/core/freebuff-live-session.ts` (socket-first tmux launcher and
+session helper), `src/core/freebuff-model-catalog.ts` (catalog availability),
+`src/core/housing-live-search.ts` (end-to-end flow), `src/core/live-model-filter.ts`
+(input/output validation and merge). Model tests never launch live sessions; they
+inject fetchers or parse fixtures.
+
+**Freebuff usage policy:** Freebuff refuses repeated identical automated prompts
+as "Scripted or automated use" and records a daily strike. Run the live auto
+search only when Michael asks, never in a loop or schedule for retries. If the
+model turn ends with outcome `error`, read the pane: a usage-policy block must be
+reported to Michael and all further live prompts stopped (the flow does not retry
+after a detected policy block; do not reword prompts to evade it).

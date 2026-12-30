@@ -21,6 +21,7 @@ export interface SessionHandle {
 	readEvents(): AsyncIterable<LifecycleEvent>;
 	dismissTakeover(): Promise<void>;
 	close(): Promise<void>;
+	capturePane?(): string;
 }
 
 export interface ProbeSessionLauncher {
@@ -33,7 +34,11 @@ export interface ProbeAdapterOptions {
 	timeoutMs?: number;
 }
 
-export type ModelProbe = (modelId: string) => Promise<{ available: boolean; reason?: string }>;
+export type ModelProbe = (modelId: string) => Promise<{
+	available: boolean;
+	reason?: string;
+	policyBlocked?: boolean;
+}>;
 
 function isPurchaseInUse(event: LifecycleEvent): boolean {
 	if (event.type === 'purchase_in_use') return true;
@@ -47,9 +52,17 @@ function isAdmitted(event: LifecycleEvent): boolean {
 	return event.outcome === 'done' || event.outcome === undefined;
 }
 
+
+
+function isPolicyBlocked(pane: string | undefined): boolean {
+	if (!pane) return false;
+	const normalized = pane.replace(/\s+/g, ' ');
+	return /usage policy|scripted or automated use/i.test(normalized);
+}
+
 export function createProbeAdapter(options: ProbeAdapterOptions): ModelProbe {
 	const { launcher, prompt, timeoutMs = 30_000 } = options;
-	return async (modelId: string) => {
+	return async (modelId: string): Promise<{ available: boolean; reason?: string; policyBlocked?: boolean }> => {
 		let session: SessionHandle;
 		try {
 			session = await launcher.launch(modelId);
@@ -87,17 +100,27 @@ export function createProbeAdapter(options: ProbeAdapterOptions): ModelProbe {
 						return { available: true };
 					}
 					if (event.type === 'turn_completed' || event.type === 'turn_finished') {
+						const policyBlocked = isPolicyBlocked(session.capturePane?.());
 						await session.close();
-						return { available: false, reason: `turn ${event.outcome ?? 'failed'}` };
+						return {
+							available: false,
+							reason: policyBlocked ? 'Freebuff usage-policy block' : `turn ${event.outcome ?? 'failed'}`,
+							policyBlocked,
+						};
 					}
 				}
 			} catch (error) {
+				const policyBlocked = isPolicyBlocked(session.capturePane?.());
 				try { await session.close(); } catch {}
-				return { available: false, reason: `probe error: ${String(error)}` };
+				return {
+					available: false,
+					reason: policyBlocked ? 'Freebuff usage-policy block' : `probe error: ${String(error)}`,
+					policyBlocked,
+				};
 			}
 		})();
 
-		const timeoutPromise = new Promise<{ available: boolean; reason?: string }>((resolve) => {
+		const timeoutPromise = new Promise<{ available: boolean; reason?: string; policyBlocked?: boolean }>((resolve) => {
 			setTimeout(() => resolve({ available: false, reason: 'probe timeout' }), timeoutMs);
 		});
 

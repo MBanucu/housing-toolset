@@ -178,3 +178,37 @@ test('autoSelectFilterModels de-duplicates skipped models across rounds', async 
 	assert.equal(flintEntries.length, 1);
 	assert.equal(result.enough, false);
 });
+
+test('live compiled catalog ids of the three DeepSeek models are excluded too', () => {
+	assert.equal(isExcludedModel('m-096e75164d'), true);
+	assert.equal(isExcludedModel('m-8db1ccbba6'), true);
+	assert.equal(isExcludedModel('m-61c26317cc'), true);
+	assert.equal(isExcludedModel('DeepSeek V4.1 Flash'), true);
+	assert.equal(isExcludedModel('m-02244092cb'), false); // Glyph Cluster
+	assert.equal(isExcludedModel('m-9877f4d3ee'), false); // Beam 1.0
+	assert.deepEqual(
+		candidateModels(['m-096e75164d', 'm-02244092cb', 'm-61c26317cc', 'm-9877f4d3ee']),
+		['m-02244092cb', 'm-9877f4d3ee'],
+	);
+});
+
+test('autoSelectFilterModels stops all probing on a usage-policy block', async () => {
+	const probed: string[] = [];
+	const result = await autoSelectFilterModels({
+		candidates: ['flint/flint-1.1', 'glyph/glyph-cluster', 'upstage/solar-pro4'],
+		maxRounds: 2,
+		probe: async (modelId) => {
+			probed.push(modelId);
+			if (modelId === 'flint/flint-1.1') {
+				return { available: false, reason: 'Freebuff usage-policy block', policyBlocked: true };
+			}
+			return { available: true };
+		},
+	});
+	assert.equal(result.policyBlocked, true);
+	assert.equal(result.enough, false);
+	assert.deepEqual(probed, ['flint/flint-1.1']);
+	assert.deepEqual(result.selected, []);
+	assert.equal(result.skipped.length, 1);
+	assert.match(result.skipped[0].reason, /usage-policy/);
+});

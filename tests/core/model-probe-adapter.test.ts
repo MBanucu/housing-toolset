@@ -127,3 +127,30 @@ test('createProbeAdapter treats error outcome as unavailable', async () => {
 	const r = await probe('flint/flint-1.1');
 	assert.equal(r.available, false);
 });
+
+test('createProbeAdapter flags a usage-policy block from the pane', async () => {
+	let closed = false;
+	const launcher: ProbeSessionLauncher = {
+		async launch() {
+			return {
+				modelId: 'm',
+				async sendPrompt() {},
+				async *readEvents() {
+					yield { type: 'session_ready' };
+					yield { type: 'turn_completed', outcome: 'error' };
+				},
+				async dismissTakeover() {},
+				async close() { closed = true; },
+				capturePane() {
+					return 'Error Freebuff did not send this message to the model. It breaks the usage policy (Scripted or automated use): it counts as strike 1 today.';
+				},
+			};
+		},
+	};
+	const probe = createProbeAdapter({ launcher, prompt: 'preflight', timeoutMs: 1000 });
+	const r = await probe('flint/flint-1.1');
+	assert.equal(r.available, false);
+	assert.equal(r.policyBlocked, true);
+	assert.match(r.reason ?? '', /usage-policy block/);
+	assert.equal(closed, true);
+});

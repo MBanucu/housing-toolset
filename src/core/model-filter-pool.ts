@@ -12,8 +12,19 @@
 // step performed by the agent; see the housing-toolset skill. This module
 // owns the decision logic, which is pure and testable.
 
-/** Provider prefix of the hour-costing DeepSeek models. */
+/** Provider prefix of the hour-costing DeepSeek models (catalog slug form). */
 export const EXCLUDED_MODEL_PREFIX = 'deepseek/';
+
+/**
+ * Compiled catalog keys of the three hour-costing DeepSeek models in the live
+ * Freebuff catalog. The live API returns these `m-...` keys, not provider slugs,
+ * so checking only the prefix would let all three through.
+ */
+export const EXCLUDED_MODEL_IDS: readonly string[] = [
+	'm-096e75164d', // DeepSeek V4.1 Flash Fast
+	'm-8db1ccbba6', // DeepSeek V4.1 Flash
+	'm-61c26317cc', // DeepSeek V4.1 Flash Efficient
+];
 
 /** Minimum number of distinct models the filter step requires. */
 export const DEFAULT_MIN_FILTER_MODELS = 2;
@@ -23,6 +34,8 @@ export interface ModelProbeResult {
 	available: boolean;
 	/** Optional reason when the model was skipped. */
 	reason?: string;
+	/** True when Freebuff refused the prompt as a usage-policy violation. */
+	policyBlocked?: boolean;
 }
 
 export type ModelProbe = (modelId: string) => Promise<ModelProbeResult>;
@@ -34,6 +47,8 @@ export interface FilterModelSelection {
 	skipped: Array<{ modelId: string; reason: string }>;
 	/** True when at least `minCount` distinct models were selected. */
 	enough: boolean;
+	/** True when probing stopped because of a Freebuff usage-policy block. */
+	policyBlocked?: boolean;
 }
 
 export interface AutoSelectResult extends FilterModelSelection {
@@ -59,7 +74,9 @@ export interface AutoSelectOptions {
  * hours (the three DeepSeek variants).
  */
 export function isExcludedModel(modelId: string): boolean {
-	return modelId.startsWith(EXCLUDED_MODEL_PREFIX);
+	if (EXCLUDED_MODEL_IDS.includes(modelId)) return true;
+	// Covers provider-slug keys (`deepseek/...`) and display names.
+	return /deepseek/i.test(modelId);
 }
 
 /**
@@ -122,7 +139,9 @@ export async function autoSelectFilterModels(
 	let selected: string[] = [];
 	const skipped: Array<{ modelId: string; reason: string }> = [];
 	let rounds = 0;
+	let policyBlocked = false;
 
+	try {
 	for (let round = 0; round < maxRounds && selected.length < minCount; round++) {
 		if (round > 0 && roundDelayMs > 0) await sleep(roundDelayMs);
 		rounds++;
@@ -136,6 +155,14 @@ export async function autoSelectFilterModels(
 			} catch (error) {
 				result = { available: false, reason: `probe error: ${String(error)}` };
 			}
+			if (result.policyBlocked) {
+				// Stop probing entirely on a usage-policy block.
+				if (!skipped.some((entry) => entry.modelId === modelId)) {
+					skipped.push({ modelId, reason: result.reason ?? 'Freebuff usage-policy block' });
+				}
+				// Mark enough=false by returning early via a flag; use a thrown sentinel.
+				throw new Error('FREEBUFF_POLICY_BLOCK');
+			}
 			if (result.available) {
 				selected.push(modelId);
 				already.add(modelId);
@@ -147,11 +174,16 @@ export async function autoSelectFilterModels(
 			}
 		}
 	}
+	} catch (error) {
+		if (!(error instanceof Error) || error.message !== 'FREEBUFF_POLICY_BLOCK') throw error;
+		policyBlocked = true;
+	}
 
 	return {
 		selected,
 		skipped,
 		enough: selected.length >= minCount,
 		rounds,
+		policyBlocked,
 	};
 }
