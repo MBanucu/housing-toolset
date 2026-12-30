@@ -147,8 +147,11 @@ export function runHousingSearchRound(options: {
 	buildMessage: (candidate: HousingSearchCandidate) => string;
 	actor: string;
 	createPoll: PollCreator;
-	modelFilter?: ModelFilterFn;
+	modelFilter: ModelFilterFn;
 }): SearchRoundResult {
+	if (!options.modelFilter) {
+		throw new Error('modelFilter is required: every offer must pass the simple-model text check before a draft is created');
+	}
 	const filtered = filterSearchCandidates(options.candidates, options.criteria);
 	const newCandidates = deduplicateCandidates(filtered.accepted, options.existingKeys);
 
@@ -158,15 +161,16 @@ export function runHousingSearchRound(options: {
 	const modelPassed: HousingSearchCandidate[] = [];
 	const modelFlagged: Array<{ candidate: HousingSearchCandidate; decision: ModelFilterDecision }> = [];
 	for (const candidate of newCandidates) {
-		if (options.modelFilter) {
-			const decision = options.modelFilter(candidate);
-			if (decision.passed && !decision.flagged) {
-				modelPassed.push(candidate);
-			} else {
-				modelFlagged.push({ candidate, decision });
-			}
-		} else {
+		const decision = options.modelFilter(candidate);
+		const distinctModels = new Set(decision.models);
+		if (decision.passed && !decision.flagged && distinctModels.size >= 2) {
 			modelPassed.push(candidate);
+		} else {
+			if (distinctModels.size < 2) {
+				decision.reasons = [...decision.reasons, 'insufficient_models'];
+				decision.passed = false;
+			}
+			modelFlagged.push({ candidate, decision });
 		}
 	}
 

@@ -101,6 +101,109 @@ test('createPollsForDrafts creates one poll per draft', () => {
 	assert.deepEqual(polls, ['req-1']);
 });
 
+test('runHousingSearchRound refuses when no modelFilter is provided', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'housing-search-'));
+	const ledger = new HousingLedger({ stateDir: dir });
+	try {
+		const known = new Set<DeduplicationKey>();
+		assert.throws(
+			() => runHousingSearchRound({
+				candidates: [candidate()],
+				criteria,
+				existingKeys: known,
+				ledger,
+				buildMessage: (item) => `message for ${item.listingId}`,
+				actor: 'hermes',
+				createPoll: (draft) => `poll-${draft.requestId}`
+			} as any),
+			/modelFilter is required/
+		);
+		assert.equal(ledger.list().length, 0);
+	} finally {
+		ledger.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test('runHousingSearchRound model filter: passing decision proceeds to draft and poll', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'housing-search-'));
+	const ledger = new HousingLedger({ stateDir: dir });
+	try {
+		const result = runHousingSearchRound({
+			candidates: [candidate()],
+			criteria,
+			existingKeys: new Set(),
+			ledger,
+			buildMessage: (item) => `message for ${item.listingId}`,
+			actor: 'hermes',
+			createPoll: (draft) => `poll-${draft.requestId}`,
+			modelFilter: () => ({ passed: true, flagged: false, reasons: [], models: ['beam', 'nemotron'] })
+		});
+		assert.equal(result.modelPassed.length, 1);
+		assert.equal(result.modelFlagged.length, 0);
+		assert.equal(result.drafts.length, 1);
+		assert.equal(result.pollIds.length, 1);
+	} finally {
+		ledger.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test('runHousingSearchRound model filter: failed candidate blocked, passing candidate still drafted', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'housing-search-'));
+	const ledger = new HousingLedger({ stateDir: dir });
+	try {
+		const result = runHousingSearchRound({
+			candidates: [candidate(), candidate({ listingId: '2' })],
+			criteria,
+			existingKeys: new Set(),
+			ledger,
+			buildMessage: (item) => `message for ${item.listingId}`,
+			actor: 'hermes',
+			createPoll: (draft) => `poll-${draft.requestId}`,
+			modelFilter: (c) => {
+				if (c.listingId === '2') {
+					return { passed: false, flagged: true, reasons: ['model_disagreement'], models: ['beam', 'nemotron'] };
+				}
+				return { passed: true, flagged: false, reasons: [], models: ['beam', 'nemotron'] };
+			}
+		});
+		assert.equal(result.modelPassed.length, 1);
+		assert.equal(result.modelFlagged.length, 1);
+		assert.equal(result.drafts.length, 1);
+		assert.equal(result.pollIds.length, 1);
+		assert.equal(result.modelFlagged[0].candidate.listingId, '2');
+	} finally {
+		ledger.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test('runHousingSearchRound model filter: fewer than two distinct models cannot pass', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'housing-search-'));
+	const ledger = new HousingLedger({ stateDir: dir });
+	try {
+		const result = runHousingSearchRound({
+			candidates: [candidate()],
+			criteria,
+			existingKeys: new Set(),
+			ledger,
+			buildMessage: (item) => `message for ${item.listingId}`,
+			actor: 'hermes',
+			createPoll: (draft) => `poll-${draft.requestId}`,
+			modelFilter: () => ({ passed: true, flagged: false, reasons: [], models: ['beam'] })
+		});
+		assert.equal(result.modelPassed.length, 0);
+		assert.equal(result.modelFlagged.length, 1);
+		assert.equal(result.drafts.length, 0);
+		assert.equal(result.pollIds.length, 0);
+		assert.ok(result.modelFlagged[0].decision.reasons.includes('insufficient_models'));
+	} finally {
+		ledger.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test('runHousingSearchRound prepares drafts and polls only for new fitting offers', () => {
 	const dir = mkdtempSync(join(tmpdir(), 'housing-search-'));
 	const ledger = new HousingLedger({ stateDir: dir });
@@ -113,7 +216,8 @@ test('runHousingSearchRound prepares drafts and polls only for new fitting offer
 			ledger,
 			buildMessage: (item) => `message for ${item.listingId}`,
 			actor: 'hermes',
-			createPoll: (draft) => `poll-${draft.requestId}`
+			createPoll: (draft) => `poll-${draft.requestId}`,
+			modelFilter: () => ({ passed: true, flagged: false, reasons: [], models: ['beam', 'nemotron'] })
 		});
 		assert.equal(result.accepted.length, 2);
 		assert.equal(result.newCandidates.length, 1);
