@@ -34,6 +34,8 @@ export interface ModelProbeResult {
 	available: boolean;
 	/** Optional reason when the model was skipped. */
 	reason?: string;
+	/** True when Freebuff refused the prompt as a usage-policy violation. */
+	policyBlocked?: boolean;
 }
 
 export type ModelProbe = (modelId: string) => Promise<ModelProbeResult>;
@@ -45,6 +47,8 @@ export interface FilterModelSelection {
 	skipped: Array<{ modelId: string; reason: string }>;
 	/** True when at least `minCount` distinct models were selected. */
 	enough: boolean;
+	/** True when probing stopped because of a Freebuff usage-policy block. */
+	policyBlocked?: boolean;
 }
 
 export interface AutoSelectResult extends FilterModelSelection {
@@ -135,7 +139,9 @@ export async function autoSelectFilterModels(
 	let selected: string[] = [];
 	const skipped: Array<{ modelId: string; reason: string }> = [];
 	let rounds = 0;
+	let policyBlocked = false;
 
+	try {
 	for (let round = 0; round < maxRounds && selected.length < minCount; round++) {
 		if (round > 0 && roundDelayMs > 0) await sleep(roundDelayMs);
 		rounds++;
@@ -149,6 +155,14 @@ export async function autoSelectFilterModels(
 			} catch (error) {
 				result = { available: false, reason: `probe error: ${String(error)}` };
 			}
+			if (result.policyBlocked) {
+				// Stop probing entirely on a usage-policy block.
+				if (!skipped.some((entry) => entry.modelId === modelId)) {
+					skipped.push({ modelId, reason: result.reason ?? 'Freebuff usage-policy block' });
+				}
+				// Mark enough=false by returning early via a flag; use a thrown sentinel.
+				throw new Error('FREEBUFF_POLICY_BLOCK');
+			}
 			if (result.available) {
 				selected.push(modelId);
 				already.add(modelId);
@@ -160,11 +174,16 @@ export async function autoSelectFilterModels(
 			}
 		}
 	}
+	} catch (error) {
+		if (!(error instanceof Error) || error.message !== 'FREEBUFF_POLICY_BLOCK') throw error;
+		policyBlocked = true;
+	}
 
 	return {
 		selected,
 		skipped,
 		enough: selected.length >= minCount,
 		rounds,
+		policyBlocked,
 	};
 }

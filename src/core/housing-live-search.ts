@@ -206,6 +206,21 @@ export async function runLiveHousingAutoSearch(
 		roundDelayMs: 1500,
 	});
 
+	if (selection.policyBlocked) {
+		// Stop all probing/filtering on a usage-policy block.
+		return {
+			sourceResults,
+			accepted: orchestration.accepted.length,
+			rejected: orchestration.rejected,
+			newCandidates: orchestration.newCandidates,
+			detailResults: [],
+			catalog,
+			selection,
+			filterRuns: [],
+			merge: null,
+		};
+	}
+
 	if (!selection.enough) {
 		return {
 			sourceResults,
@@ -273,7 +288,8 @@ export async function runLiveHousingAutoSearch(
 		attempt < 3
 			&& goodModels < minModels
 			&& remainingPool.length > 0
-			&& !filterRuns.some((run) => run.policyBlocked);
+			&& !filterRuns.some((run) => run.policyBlocked)
+		&& !selection.policyBlocked;
 		attempt++
 	) {
 		const extra = await autoSelectFilterModels({
@@ -282,6 +298,11 @@ export async function runLiveHousingAutoSearch(
 			minCount: minModels - goodModels,
 			maxRounds: 1,
 		});
+		if (extra.policyBlocked) {
+			selection.skipped.push(...extra.skipped);
+			selection.policyBlocked = true;
+			break;
+		}
 		if (extra.selected.length === 0) break;
 		usedModels.push(...extra.selected);
 		skipped.push(...extra.skipped);
