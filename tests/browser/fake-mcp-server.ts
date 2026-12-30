@@ -11,12 +11,23 @@ if (!stateFile || !logFile) {
   process.exit(2);
 }
 
-type FakeTab = { id: string; url: string; title: string; owner: string; ownerPid: number };
+type FakeTab = {
+  id: string;
+  url: string;
+  title: string;
+  owner: string;
+  ownerPid: number;
+  draftMessage?: string;
+  contactOpen?: boolean;
+  sent?: boolean;
+};
+type FakeSentMessage = { adUrl: string; message: string; conversationId: string; messageId: string };
 type FakeState = {
   tabs: FakeTab[];
   activeCalls: number;
   maxConcurrentCalls: number;
   maxOpenTabs: number;
+  sentMessages: FakeSentMessage[];
 };
 
 function readState(): FakeState {
@@ -27,10 +38,39 @@ function readState(): FakeState {
       activeCalls: Number(parsed.activeCalls) || 0,
       maxConcurrentCalls: Number(parsed.maxConcurrentCalls) || 0,
       maxOpenTabs: Number(parsed.maxOpenTabs) || 0,
+      sentMessages: Array.isArray(parsed.sentMessages) ? parsed.sentMessages : [],
     };
   } catch {
-    return { tabs: [], activeCalls: 0, maxConcurrentCalls: 0, maxOpenTabs: 0 };
+    return { tabs: [], activeCalls: 0, maxConcurrentCalls: 0, maxOpenTabs: 0, sentMessages: [] };
   }
+}
+
+// Offline model of the Kleinanzeigen contact form flow. The fake server never
+// touches the network: `click` and `type` only change the fake tab state.
+const SEND_MODE = process.env.FAKE_MCP_SEND_MODE ?? "ok";
+const LOGGED_OUT = process.env.FAKE_MCP_LOGGED_OUT === "1";
+
+function pageText(tab: FakeTab, state: FakeState): string {
+  if (tab.url.includes("/m-nachrichten.html")) {
+    if (LOGGED_OUT) return "Nachrichten\nBitte melde dich an, um deine Nachrichten zu sehen.";
+    const lines = state.sentMessages.map((entry) => `Konversation mit ${entry.conversationId}: ${entry.message.split("\n")[0]}`);
+    return ["Nachrichten", ...lines].join("\n");
+  }
+  if (tab.url.includes("/s-anzeige/")) {
+    if (LOGGED_OUT) {
+      return "Nachricht senden\nBitte melde dich an, um eine Nachricht zu senden.";
+    }
+    return [
+      "Anzeige",
+      "Nachricht senden",
+      tab.contactOpen ? "Kontaktformular geöffnet" : "Kontakt geschlossen",
+      tab.draftMessage ? "Nachricht eingetragen" : "Nachricht leer",
+      tab.sent ? "Zu meinen Nachrichten" : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+  return `Page text for ${tab.url} (${tab.title})`;
 }
 
 function writeState(state: FakeState): void {
@@ -42,7 +82,7 @@ function logEvent(event: string, fields: Record<string, unknown> = {}): void {
 }
 
 function titleFor(url: string): string {
-  if (url.includes("cuba.html")) return "CUBA human verification";
+  if (url.includes("cuba.html") || url.includes("captcha.html")) return "CUBA human verification";
   return `Page ${url}`;
 }
 
@@ -65,7 +105,10 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
   for (const line of lines) {
     const gotoMatch = /^goto:?\s+(.+)$/i.exec(line);
     if (gotoMatch) {
-      const url = gotoMatch[1].trim();
+      let url = gotoMatch[1].trim();
+      if (SEND_MODE === "captcha_on_listing" && url.includes("/s-anzeige/")) {
+        url = "https://www.kleinanzeigen.de/captcha.html";
+      }
       const state = readState();
       const existing = currentTabId ? state.tabs.find((tab) => tab.id === currentTabId) : undefined;
       if (existing) {
@@ -77,7 +120,7 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
         outputs.push(`navigated tab ${existing.id} to ${url}`);
       } else {
         const id = nextTabId(state.tabs);
-        state.tabs.push({ id, url, title: titleFor(url), owner: clientName, ownerPid: process.pid });
+        state.tabs.push({ id, url, title: titleFor(url), owner: clientName, ownerPid: process.pid, contactOpen: false });
         state.maxOpenTabs = Math.max(state.maxOpenTabs, state.tabs.length);
         writeState(state);
         currentTabId = id;
@@ -135,8 +178,71 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
       const state = readState();
       const tab = currentTabId ? state.tabs.find((entry) => entry.id === currentTabId) : undefined;
       if (!tab) throw new Error("no current tab for get text");
-      outputs.push(`Page text for ${tab.url} (${tab.title})`);
+      outputs.push(pageText(tab, state));
       continue;
+    }
+
+    const typeMatch = /^type\s+(\S+)\s+(.+)$/i.exec(line);
+    if (typeMatch) {
+      const selector = typeMatch[1];
+      const value = JSON.parse(typeMatch[2]);
+      const state = readState();
+      const tab = currentTabId ? state.tabs.find((entry) => entry.id === currentTabId) : undefined;
+      if (!tab) throw new Error("no current tab for type");
+      if (selector !== "#viewad-contact-message") throw new Error(`unknown field: ${selector}`);
+      if (!tab.contactOpen) throw new Error("contact form is not open");
+      tab.draftMessage = String(value);
+      writeState(state);
+      logEvent("form_type", { clientName, id: tab.id, selector });
+      outputs.push(`typed into ${selector}`);
+      continue;
+    }
+
+    const clickMatch = /^click\s+(\S+)$/i.exec(line);
+    if (clickMatch) {
+      const selector = clickMatch[1];
+      const state = readState();
+      const tab = currentTabId ? state.tabs.find((entry) => entry.id === currentTabId) : undefined;
+      if (!tab) throw new Error("no current tab for click");
+      if (selector === "#viewad-contact-button") {
+        if (LOGGED_OUT) throw new Error("contact button is behind a login gate");
+        tab.contactOpen = true;
+        writeState(state);
+        logEvent("form_open", { clientName, id: tab.id });
+        outputs.push("clicked #viewad-contact-button");
+        continue;
+      }
+      if (selector === "#viewad-contact-submit") {
+        if (LOGGED_OUT) throw new Error("send button is behind a login gate");
+        if (!tab.contactOpen || !tab.draftMessage) throw new Error("contact form is not filled");
+        logEvent("form_submit_click", { clientName, id: tab.id });
+        if (SEND_MODE === "captcha_on_click") {
+          tab.url = "https://www.kleinanzeigen.de/captcha.html";
+          tab.title = "CUBA human verification";
+          writeState(state);
+          outputs.push("clicked #viewad-contact-submit");
+          continue;
+        }
+        if (SEND_MODE === "lost") {
+          // Click appears to work, but the platform never records the thread.
+          tab.sent = true;
+          writeState(state);
+          outputs.push("clicked #viewad-contact-submit");
+          continue;
+        }
+        const n = state.sentMessages.length + 1;
+        state.sentMessages.push({
+          adUrl: tab.url,
+          message: tab.draftMessage,
+          conversationId: `conv-${String(n).padStart(4, "0")}`,
+          messageId: `msg-${String(n).padStart(4, "0")}`,
+        });
+        tab.sent = true;
+        writeState(state);
+        outputs.push("clicked #viewad-contact-submit");
+        continue;
+      }
+      throw new Error(`unknown click target: ${selector}`);
     }
 
     if (/^get\s+title$/i.test(line)) {

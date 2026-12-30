@@ -8,6 +8,7 @@ import { EXIT_CODES, HousingToolsetError, exitCodeForError, isHousingToolsetErro
 import { HousingLedger, type RequestRecord } from './core/ledger.ts';
 import { assertTransition } from './core/state-machine.ts';
 
+
 type ParsedArgs = {
 	positionals: string[];
 	flags: Record<string, string | true>;
@@ -86,12 +87,13 @@ function usage(): string {
 		'  send <id>                      placeholder; validates the request and exits non-zero',
 		'  verify <id>                    placeholder; validates the request and exits non-zero',
 		'',
-		'Exit codes: 0 ok, 2 validation error, 3 not found, 4 state/approval conflict, 5 adapter not implemented.',
+		'Exit codes: 0 ok, 2 validation error, 3 not found, 4 state/approval conflict or pre-send check,',
+		'            5 adapter not implemented or not configured, 6 human check or unverified send.',
 		'State directory: $HOUSING_TOOLSET_HOME or ~/.local/share/housing-toolset.'
 	].join('\n');
 }
 
-function run(argv: string[]): number {
+async function run(argv: string[]): Promise<number> {
 	if (argv.length === 0 || argv[0] === '-h' || argv[0] === '--help' || argv[0] === 'help') {
 		process.stdout.write(`${usage()}\n`);
 		return EXIT_CODES.ok;
@@ -252,7 +254,7 @@ function run(argv: string[]): number {
 				return EXIT_CODES.ok;
 			}
 			case 'send': {
-				const parsed = parse([]);
+				const parsed = parse(['agent', 'approval-ref', 'actor']);
 				if (parsed.positionals.length !== 1) {
 					throw new HousingToolsetError('validation_error', 'send needs exactly one request id');
 				}
@@ -266,8 +268,8 @@ function run(argv: string[]): number {
 				// Validates the transition without changing any state.
 				assertTransition(record.state, 'sending');
 				throw new HousingToolsetError(
-					'send_adapter_not_implemented',
-					'the guarded send path is not implemented in this issue; the request was not changed',
+					'send_adapter_unavailable',
+					'the guarded send adapter is not available in this build; live sending stays blocked and the request was not changed',
 					{ id: record.id, state: record.state }
 				);
 			}
@@ -299,7 +301,7 @@ function run(argv: string[]): number {
 }
 
 try {
-	process.exitCode = run(process.argv.slice(2));
+	process.exitCode = await run(process.argv.slice(2));
 } catch (error) {
 	if (isHousingToolsetError(error)) {
 		process.stderr.write(`error ${error.code}: ${error.message}\n`);

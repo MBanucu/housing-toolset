@@ -174,7 +174,7 @@ test('MCP tools prepare, show, approve, list, status and the send placeholder', 
 
 		const send = await client.call('send', { id });
 		assert.equal(send.isError, true);
-		assert.equal(send.payload.error.code, 'send_adapter_not_implemented');
+		assert.equal(send.payload.error.code, 'send_adapter_unavailable');
 		const after = await client.call('show', { id });
 		assert.equal(after.payload.request.state, 'approved');
 		assert.equal(after.payload.audit.length, 2);

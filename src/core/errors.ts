@@ -10,7 +10,13 @@ export type HousingErrorCode =
 	| 'approval_mismatch'
 	| 'approval_ref_reused'
 	| 'send_adapter_not_implemented'
-	| 'verify_adapter_not_implemented';
+	| 'verify_adapter_not_implemented'
+	| 'send_adapter_unavailable'
+	| 'pre_send_check_failed'
+	| 'login_required'
+	| 'human_check_required'
+	| 'send_failed'
+	| 'sent_unverified';
 
 export class HousingToolsetError extends Error {
 	readonly code: HousingErrorCode;
@@ -28,14 +34,17 @@ export function isHousingToolsetError(error: unknown): error is HousingToolsetEr
 	return error instanceof HousingToolsetError;
 }
 
-// Process exit codes for the CLI. 0 is success.
+// Process exit codes for the CLI. 0 is success. 6 means the outcome needs
+// Michael's attention: a bot check waits in Chrome, or a send could not be
+// verified and is terminal without retry.
 export const EXIT_CODES = {
 	ok: 0,
 	unexpected: 1,
 	validation: 2,
 	notFound: 3,
 	conflict: 4,
-	notImplemented: 5
+	notImplemented: 5,
+	review: 6
 } as const;
 
 export function exitCodeForError(code: HousingErrorCode): number {
@@ -50,7 +59,15 @@ export function exitCodeForError(code: HousingErrorCode): number {
 		case 'approval_ref_reused':
 			return EXIT_CODES.conflict;
 		case 'send_adapter_not_implemented':
+		case 'send_adapter_unavailable':
 		case 'verify_adapter_not_implemented':
 			return EXIT_CODES.notImplemented;
+		case 'pre_send_check_failed':
+		case 'login_required':
+		case 'send_failed':
+			return EXIT_CODES.conflict;
+		case 'human_check_required':
+		case 'sent_unverified':
+			return EXIT_CODES.review;
 	}
 }

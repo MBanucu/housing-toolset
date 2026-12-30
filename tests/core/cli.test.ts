@@ -101,9 +101,9 @@ test('CLI status, prepare, show, approve, list and the send placeholder', () => 
 
 		const send = runCli(['send', id, '--json'], dir);
 		assert.equal(send.status, 5);
-		assert.match(send.stderr, /error send_adapter_not_implemented:/);
+		assert.match(send.stderr, /error send_adapter_unavailable:/);
 		const errorLine = send.stderr.trim().split('\n').at(-1) ?? '';
-		assert.equal(JSON.parse(errorLine).error.code, 'send_adapter_not_implemented');
+		assert.equal(JSON.parse(errorLine).error.code, 'send_adapter_unavailable');
 		assert.equal(parseJson(runCli(['show', id, '--json'], dir).stdout).request.state, 'approved');
 	});
 });

@@ -203,6 +203,7 @@ export function readFakeState(sandbox: Sandbox): {
   activeCalls: number;
   maxConcurrentCalls: number;
   maxOpenTabs: number;
+  sentMessages: any[];
 } {
   try {
     const parsed = JSON.parse(fs.readFileSync(sandbox.stateFile, "utf8"));
@@ -211,9 +212,10 @@ export function readFakeState(sandbox: Sandbox): {
       activeCalls: Number(parsed.activeCalls) || 0,
       maxConcurrentCalls: Number(parsed.maxConcurrentCalls) || 0,
       maxOpenTabs: Number(parsed.maxOpenTabs) || 0,
+      sentMessages: Array.isArray(parsed.sentMessages) ? parsed.sentMessages : [],
     };
   } catch {
-    return { tabs: [], activeCalls: 0, maxConcurrentCalls: 0, maxOpenTabs: 0 };
+    return { tabs: [], activeCalls: 0, maxConcurrentCalls: 0, maxOpenTabs: 0, sentMessages: [] };
   }
 }
 
