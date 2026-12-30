@@ -7,6 +7,8 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { HousingToolsetError } from './errors.ts';
+import { PINNED_SENT_UNVERIFIED_CONFIRMATION } from './pinned-sent-unverified.ts';
+import { parseThreadVerificationPayload, verifyThreadPayload } from '../platforms/wg-gesucht/messages.ts';
 import {
 	boundedWorkerErrorForAudit,
 	isPinnedLegacyPreClickRecovery,
@@ -861,6 +863,196 @@ export class HousingLedger {
 				},
 				metadata: { threadUrl, conversationId, platformMessageId }
 			});
+		});
+	}
+
+	// One-off, verification-only correction for the one record whose send
+	// reached the platform but whose ledger entry became terminal
+	// sent_unverified because the post-send verification eval failed. The
+	// global transition table stays unchanged; this method is pinned to the
+	// record, send-start timestamp, conversation, message, text hash,
+	// recipient and title in PINNED_SENT_UNVERIFIED_CONFIRMATION. It only reads
+	// the given bounded proof; it never opens a browser or sends anything.
+	confirmSentUnverified(
+		id: string,
+		input: { rawProof: string; approvalRef: string; actor: string }
+	): RequestRecord {
+		const pin = PINNED_SENT_UNVERIFIED_CONFIRMATION;
+		if (typeof id !== 'string' || id.trim() !== pin.requestId) {
+			throw new HousingToolsetError('invalid_transition', 'confirmation refused: pinned to one sent_unverified record', {
+				requestId: typeof id === 'string' ? id : null
+			});
+		}
+		const approvalRef = requireText(input.approvalRef, 'approvalRef', 200);
+		const actor = requireText(input.actor, 'actor', MAX_SHORT_FIELD);
+		if (typeof input.rawProof !== 'string') {
+			throw validationError('rawProof must be a string', { field: 'rawProof' });
+		}
+		if (!input.rawProof.trim()) throw validationError('rawProof must not be empty', { field: 'rawProof' });
+		if (input.rawProof.length > 100_000) throw validationError('rawProof is too long (max 100000)', { field: 'rawProof' });
+		const rawProof = input.rawProof;
+
+		return this.transaction(() => {
+			const record = this.requireRow(pin.requestId);
+			if (record.state !== 'sent_unverified') {
+				throw new HousingToolsetError(
+					'invalid_transition',
+					`confirmSentUnverified requires state sent_unverified (current ${record.state})`,
+					{ from: record.state, to: 'verified' }
+				);
+			}
+			if (record.platform !== pin.platform) {
+				throw new HousingToolsetError('invalid_transition', 'confirmation refused: pinned platform mismatch', {
+					platform: record.platform
+				});
+			}
+			if (!record.approval_ref || !record.approver || !record.approved_at) {
+				throw new HousingToolsetError('approval_mismatch', 'confirmation refused: missing approval binding', {
+					id: record.id
+				});
+			}
+			if (record.message_sha256 !== pin.messageSha256 || sha256Hex(record.message_text) !== pin.messageSha256) {
+				throw new HousingToolsetError('approval_mismatch', 'confirmation refused: approved message text hash mismatch', {
+					expected: pin.messageSha256,
+					stored: record.message_sha256,
+					computed: sha256Hex(record.message_text)
+				});
+			}
+			if (record.recipient_name !== pin.recipientName) {
+				throw new HousingToolsetError('invalid_transition', 'confirmation refused: pinned recipient mismatch', {
+					expected: pin.recipientName,
+					actual: record.recipient_name
+				});
+			}
+			if (
+				record.sent_at !== null ||
+				record.verified_at !== null ||
+				record.verified_thread_url !== null ||
+				record.conversation_id !== null ||
+				record.platform_message_id !== null
+			) {
+				throw new HousingToolsetError('invalid_transition', 'confirmation refused: send or verification fields are already set', {
+					sentAt: record.sent_at,
+					verifiedAt: record.verified_at,
+					conversationId: record.conversation_id,
+					platformMessageId: record.platform_message_id
+				});
+			}
+			const audit = this.auditEvents(record.id);
+			let sendStartedIndex = -1;
+			for (let i = audit.length - 1; i >= 0; i--) {
+				if (audit[i].event === 'send_started') {
+					sendStartedIndex = i;
+					break;
+				}
+			}
+			if (sendStartedIndex < 0) {
+				throw new HousingToolsetError('invalid_transition', 'confirmation refused: no send_started audit row', {
+					id: record.id
+				});
+			}
+			const tail = audit.slice(sendStartedIndex);
+			const sendStarted = tail[0];
+			if (sendStarted.created_at !== pin.sendStartedAt) {
+				throw new HousingToolsetError('invalid_transition', 'confirmation refused: latest send_started timestamp mismatch', {
+					expected: pin.sendStartedAt,
+					actual: sendStarted.created_at
+				});
+			}
+			if (
+				tail.length !== 3 ||
+				tail[0].event !== 'send_started' ||
+				tail[1].event !== 'send_error' ||
+				tail[2].event !== 'sent_unverified' ||
+				tail[0].previous_state !== 'approved' ||
+				tail[0].new_state !== 'sending' ||
+				tail[1].previous_state !== 'sending' ||
+				tail[1].new_state !== 'sending' ||
+				tail[2].previous_state !== 'sending' ||
+				tail[2].new_state !== 'sent_unverified'
+			) {
+				throw new HousingToolsetError(
+					'invalid_transition',
+					'confirmation refused: audit does not show one failed send batch ending in sent_unverified',
+					{ events: tail.map((event) => event.event) }
+				);
+			}
+
+			const payload = parseThreadVerificationPayload(rawProof);
+			if (!payload) throw validationError('thread proof is malformed or truncated', { field: 'rawProof' });
+			const verification = verifyThreadPayload(payload, {
+				recipientName: record.recipient_name,
+				listingTitle: pin.listingTitle,
+				messageText: record.message_text
+			});
+			if (!verification.found || verification.reason !== null || !verification.messageTimestamp) {
+				throw validationError('thread proof does not verify the pinned sent message', {
+					reason: verification.reason ?? 'found_without_timestamp'
+				});
+			}
+			if (
+				verification.conversationId !== pin.conversationId ||
+				verification.messageId !== pin.platformMessageId ||
+				verification.threadUrl !== pin.threadUrl
+			) {
+				throw validationError('thread proof conversation, message id or thread URL does not match the pins', {
+					expectedConversationId: pin.conversationId,
+					actualConversationId: verification.conversationId,
+					expectedMessageId: pin.platformMessageId,
+					actualMessageId: verification.messageId,
+					expectedThreadUrl: pin.threadUrl,
+					actualThreadUrl: verification.threadUrl
+				});
+			}
+
+			const verifiedAt = this.now();
+			const result = this.db
+				.prepare(
+					`UPDATE requests
+					 SET state = 'verified', updated_at = ?, verified_at = ?, verified_thread_url = ?,
+					     conversation_id = ?, platform_message_id = ?, sent_at = ?
+					 WHERE id = ? AND state = 'sent_unverified'`
+				)
+				.run(
+					verifiedAt,
+					verifiedAt,
+					pin.threadUrl,
+					pin.conversationId,
+					pin.platformMessageId,
+					pin.sendStartedAt,
+					record.id
+				);
+			if (Number(result.changes) !== 1) {
+				throw new HousingToolsetError('invalid_transition', 'confirmation refused: record changed during confirmation', {
+					id: record.id
+				});
+			}
+			this.appendAudit({
+				requestId: record.id,
+				previousState: 'sent_unverified',
+				newState: 'verified',
+				event: 'verified_after_unverified',
+				actor,
+				reason: 'pinned verification-only correction of a sent_unverified record',
+				metadata: {
+					approvalRef,
+					proof: {
+						conversationId: verification.conversationId,
+						threadUrl: verification.threadUrl,
+						messageId: verification.messageId,
+						messageTimestamp: verification.messageTimestamp,
+						messageSha256: pin.messageSha256,
+						messageTextLength: record.message_text.length,
+						listingTitle: pin.listingTitle,
+						recipientName: record.recipient_name,
+						rawProofSha256: sha256Hex(rawProof)
+					},
+					messageTimestamp: verification.messageTimestamp,
+					sendStartedAt: pin.sendStartedAt,
+					sentAtSource: 'send_started'
+				}
+			});
+			return this.requireRow(record.id);
 		});
 	}
 

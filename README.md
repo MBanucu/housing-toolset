@@ -47,6 +47,7 @@ After Michael has explicitly approved that exact draft (see `docs/workflow.md`):
 node src/cli.ts approve <id> --approval-ref "room-message-<id>" --approver Michael   --message-sha256 <sha256 from prepare/show> --listing-id 3607062728 --actor hermes --json
 node src/cli.ts correct-recipient <id> --recipient "<account name>" --actor hermes --json   # unsent draft only; message text, hash and approval stay
 node src/cli.ts recover-pre-send <id> --worker-error "<worker error>" --worker-log-file <worker.log> --reason "<why>" --actor <name> --recovery-ref "<ref>" --json   # narrow sent_unverified -> approved only for a proven pre-click stop
+node src/cli.ts confirm-sent-unverified <id> --proof-file <thread-proof.json> --approval-ref "<ref>" --actor <name> --json   # one-off, CLI-only verification correction for the pinned Weststadt record; no browser, no send
 node src/cli.ts send <id> --json
 node src/cli.ts send-live <id> --agent <name> --approval-ref "<ref>" --json   # explicit live send, needs HOUSING_TOOLSET_LIVE_SEND=1
 node src/cli.ts verify <id> --json
