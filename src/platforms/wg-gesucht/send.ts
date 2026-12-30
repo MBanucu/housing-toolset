@@ -65,6 +65,13 @@ export const CONTACT_LINK_SELECTOR = WG_CONTACT_LINK_SELECTOR;
 export const MESSAGE_FIELD_SELECTOR = '#message_input';
 export const SUBMIT_BUTTON_SELECTOR = '#messenger_form button[type=submit]';
 
+export const READINESS_TIMEOUT_MS = 3000;
+export const PRE_SEND_READY_TIMEOUT_MARKER = 'PRE_SEND_READY_TIMEOUT';
+
+export function buildReadinessCommand(timeoutMs: number = READINESS_TIMEOUT_MS): string {
+	const visible = '(el)=>{if(!el)return false;const r=el.getBoundingClientRect();const s=getComputedStyle(el);return r.width>0&&r.height>0&&s.display!=="none"&&s.visibility!=="hidden"&&s.opacity!=="0"}';
+	return `eval (async ()=>{const timeoutMs=${timeoutMs};const visible=${visible};const ready=()=>document.readyState==="complete"&&[...document.querySelectorAll('a[href*="nachricht-senden"]')].some(visible);if(ready())return "contact_ready";await new Promise((resolve)=>{const finish=()=>{observer.disconnect();window.removeEventListener("load",onLoad);clearTimeout(timer);resolve()};const onLoad=()=>{if(ready())finish()};const observer=new MutationObserver(()=>{if(ready())finish()});observer.observe(document.documentElement,{childList:true,subtree:true,attributes:true});window.addEventListener("load",onLoad);const timer=setTimeout(finish,timeoutMs)});if(!ready())throw new Error("${PRE_SEND_READY_TIMEOUT_MARKER}");return "contact_ready"})()`;
+}
 // Guard before any click: the logged-in listing must show exactly one visible
 // contact link (Playwright strict mode needs a unique click target) and a
 // visible approved recipient name. On a logged-out page the contact box shows
@@ -201,6 +208,7 @@ export function buildSendCommands(
 ): string[] {
 	return [
 		`goto ${listingUrl}`,
+		buildReadinessCommand(),
 		buildPreSendGuardCommand(recipientName),
 		`click ${JSON.stringify(CONTACT_LINK_SELECTOR)}`,
 		`wait ${CONTACT_WAIT_MS}`,
@@ -257,13 +265,13 @@ export function classifySendBatchFailure(
 	let failureStage: 'before_contact_click' | 'contact_click_not_executed' | 'after_contact_click' | 'unknown' =
 		'unknown';
 	let preSendProof = false;
-	if (strictProof && failedCommandIndex === 2) {
+	if (strictProof && failedCommandIndex === 3) {
 		failureStage = 'contact_click_not_executed';
 		preSendProof = true;
-	} else if (failedCommandIndex === 0 || failedCommandIndex === 1) {
+	} else if (failedCommandIndex === 0 || failedCommandIndex === 1 || failedCommandIndex === 2) {
 		failureStage = 'before_contact_click';
 		preSendProof = true;
-	} else if (failedCommandIndex !== null && failedCommandIndex >= 2) {
+	} else if (failedCommandIndex !== null && failedCommandIndex >= 3) {
 		failureStage = 'after_contact_click';
 	}
 	return {
@@ -288,7 +296,7 @@ export function extractVerificationOutput(result: WorkerRunResult): string | nul
 export function isLoginGateFailure(result: WorkerRunResult): boolean {
 	if (result.ok) return false;
 	const text = `${result.message ?? ''}\n${result.output ?? ''}`;
-	return text.includes(PRE_SEND_GUARD_MARKER);
+	return text.includes(PRE_SEND_GUARD_MARKER) || text.includes(PRE_SEND_READY_TIMEOUT_MARKER);
 }
 
 async function runWorker(

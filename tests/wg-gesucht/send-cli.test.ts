@@ -227,7 +227,7 @@ test('CLI recover-pre-send returns a proven pre-click sent_unverified draft to a
 				metadata: {
 					stage: 'send_batch',
 					code: 'tool_error',
-					failedCommandIndex: 2,
+					failedCommandIndex: 3,
 					failedCommandKind: 'click',
 					failureStage: 'contact_click_not_executed',
 					preSendProof: true,

@@ -746,7 +746,7 @@ export class HousingLedger {
 				}
 				const stage = sendErrorMeta.failureStage;
 				if (stage === 'contact_click_not_executed') {
-					if (sendErrorMeta.failedCommandIndex !== 2 || sendErrorMeta.failedCommandKind !== 'click') {
+					if (sendErrorMeta.failedCommandIndex !== 3 || sendErrorMeta.failedCommandKind !== 'click') {
 						throw new HousingToolsetError('invalid_transition', 'recovery refused: recorded failure is not the contact-link click', {
 							failedCommandIndex: sendErrorMeta.failedCommandIndex ?? null,
 							failedCommandKind: sendErrorMeta.failedCommandKind ?? null
@@ -756,10 +756,10 @@ export class HousingLedger {
 					if (!parsedProof) {
 						throw validationError('worker error does not prove the contact-link click was rejected before execution', {});
 					}
-					proof = { ...parsedProof, failedCommandIndex: 2, failureStage: stage };
+					proof = { ...parsedProof, failedCommandIndex: 3, failureStage: stage };
 				} else if (stage === 'before_contact_click') {
 					const index = sendErrorMeta.failedCommandIndex;
-					if (index !== 0 && index !== 1) {
+					if (index !== 0 && index !== 1 && index !== 2) {
 						throw new HousingToolsetError('invalid_transition', 'recovery refused: recorded failure is not before the contact click', {
 							failedCommandIndex: index ?? null
 						});
