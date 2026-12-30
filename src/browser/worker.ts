@@ -627,6 +627,7 @@ export class BrowserWorker {
         url: ownedUrl,
         title: tabInfo?.title ?? "",
         output,
+        outputs: [...outputs],
       };
       this.log("operation_complete", { agent, tabId: ownedTabId });
       return result;

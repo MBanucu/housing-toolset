@@ -129,3 +129,83 @@ test('CLI send still refuses when an offline config JSON is present', async () =
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test('send-live refuses without the explicit live opt-in and changes nothing', async () => {
+	const dir = mkdtempSync(join(tmpdir(), 'housing-send-live-cli-'));
+	try {
+		const id = seedApproved(dir);
+		const result = await runCoreCli(dir, ['send-live', id, '--agent', 'freebuff-26', '--json']);
+		assert.equal(result.code, 5, result.stderr);
+		assert.match(result.stderr, /error live_send_disabled:/);
+		assert.equal(lastErrorJson(result.stderr).error.code, 'live_send_disabled');
+		const ledger = new HousingLedger({ stateDir: dir });
+		try {
+			assert.equal(ledger.get(id)?.state, 'approved');
+		} finally {
+			ledger.close();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test('send-live requires an approved draft and a matching approval reference before any page read or browser work', async () => {
+	const dir = mkdtempSync(join(tmpdir(), 'housing-send-live-cli-'));
+	try {
+		// Prepared (unapproved) draft: refused before any network or worker call.
+		const ledger0 = new HousingLedger({ stateDir: dir });
+		let preparedId: string;
+		try {
+			const prepared = ledger0.prepare({
+				platform: 'kleinanzeigen',
+				listingUrl: LISTING_URL,
+				listingId: AD_ID,
+				recipientName: RECIPIENT,
+				purpose: 'mietangebot',
+				messageText: MESSAGE
+			});
+			preparedId = prepared.request.id;
+		} finally {
+			ledger0.close();
+		}
+		const preparedRun = await runCoreCli(
+			dir,
+			['send-live', preparedId, '--agent', 'freebuff-26', '--approval-ref', 'msg-52', '--json'],
+			{ HOUSING_TOOLSET_LIVE_SEND: '1' }
+		);
+		assert.equal(preparedRun.code, 4, preparedRun.stderr);
+		assert.equal(lastErrorJson(preparedRun.stderr).error.code, 'invalid_transition');
+
+		// Approved draft with the wrong approval reference: refused, no send.
+		const dir2 = mkdtempSync(join(tmpdir(), 'housing-send-live-cli-'));
+		try {
+			const id = seedApproved(dir2);
+			const wrongRef = await runCoreCli(
+				dir2,
+				['send-live', id, '--agent', 'freebuff-26', '--approval-ref', 'msg-99', '--json'],
+				{ HOUSING_TOOLSET_LIVE_SEND: '1' }
+			);
+			assert.equal(wrongRef.code, 4, wrongRef.stderr);
+			assert.equal(lastErrorJson(wrongRef.stderr).error.code, 'approval_mismatch');
+			const ledger2 = new HousingLedger({ stateDir: dir2 });
+			try {
+				assert.equal(ledger2.get(id)?.state, 'approved');
+			} finally {
+				ledger2.close();
+			}
+		} finally {
+			rmSync(dir2, { recursive: true, force: true });
+		}
+
+		// Missing --agent is a validation error before any live action.
+		const noAgent = await runCoreCli(
+			dir,
+			['send-live', preparedId, '--json'],
+			{ HOUSING_TOOLSET_LIVE_SEND: '1' }
+		);
+		assert.equal(noAgent.code, 2, noAgent.stderr);
+		assert.equal(lastErrorJson(noAgent.stderr).error.code, 'validation_error');
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

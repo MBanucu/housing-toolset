@@ -212,6 +212,28 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
       throw new Error("tab new is not available to callers");
     }
 
+    const evalMatch = /^eval\b/i.exec(line);
+    if (evalMatch) {
+      const state = readState();
+      const tab = currentTabId ? state.tabs.find((entry) => entry.id === currentTabId) : undefined;
+      if (!tab) throw new Error("no current tab for eval");
+      if (line.includes("PRE_SEND_LOGIN_REQUIRED")) {
+        if (LOGGED_OUT || !tab.url.includes("/s-anzeige/")) throw new Error("PRE_SEND_LOGIN_REQUIRED");
+        outputs.push("contact_ready");
+        continue;
+      }
+      // Mirror the real daemon: `eval` prints compactJson(result) capped at
+      // 10,000 characters by default (READ_CAP); the test can lower the cap to
+      // prove that a truncated payload never verifies.
+      const resultFile = process.env.FAKE_MCP_EVAL_RESULT;
+      if (!resultFile || !fs.existsSync(resultFile)) throw new Error("fake daemon eval result is not configured");
+      const value = JSON.parse(fs.readFileSync(resultFile, "utf8"));
+      const cap = Number(process.env.FAKE_MCP_EVAL_MAX_CHARS ?? "10000") || 10000;
+      const json = JSON.stringify(value);
+      outputs.push(json.length > cap ? json.slice(0, cap) : json);
+      continue;
+    }
+
     if (/^get\s+text$/i.test(line)) {
       const state = readState();
       const tab = currentTabId ? state.tabs.find((entry) => entry.id === currentTabId) : undefined;
@@ -307,7 +329,8 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
 
     const sleepMatch = /^(?:sleep|wait)\s+(\d+)$/i.exec(line);
     if (sleepMatch) {
-      await new Promise((resolve) => setTimeout(resolve, Number(sleepMatch[1])));
+      const ms = process.env.FAKE_MCP_FAST_WAITS === "1" ? 1 : Number(sleepMatch[1]);
+      await new Promise((resolve) => setTimeout(resolve, ms));
       outputs.push(`waited ${sleepMatch[1]}ms`);
       continue;
     }

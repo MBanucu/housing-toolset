@@ -198,6 +198,30 @@ test('skipped and out-of-order transitions are rejected by the ledger', () => {
 	});
 });
 
+test('releaseLoginRequired returns a sending draft to approved and keeps its approval binding', () => {
+	withLedger((ledger) => {
+		const id = ledger.prepare(DRAFT).request.id;
+		ledger.approve(id, APPROVAL);
+		ledger.beginSend(id);
+		const released = ledger.releaseLoginRequired(id, { reason: 'login gate before click', actor: 'freebuff-26' });
+		assert.equal(released.state, 'approved');
+		assert.equal(released.approval_ref, APPROVAL.approvalRef);
+		assert.equal(released.approver, APPROVAL.approver);
+		const audit = ledger.auditEvents(id);
+		assert.deepEqual(
+			audit.map((event) => [event.event, event.previous_state, event.new_state]),
+			[
+				['prepared', null, 'prepared'],
+				['approved', 'prepared', 'approved'],
+				['send_started', 'approved', 'sending'],
+				['login_required', 'sending', 'approved']
+			]
+		);
+		// The same approved draft can start a new send attempt after login.
+		assert.equal(ledger.beginSend(id).state, 'sending');
+	});
+});
+
 test('duplicate prepare returns the existing record and reports a changed hash', () => {
 	withLedger((ledger) => {
 		const first = ledger.prepare(DRAFT).request;

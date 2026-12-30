@@ -104,6 +104,94 @@ function extractByTestId(html: string, tagName: string, testId: string): string 
   return null;
 }
 
+export interface MessagesVerificationPayload {
+  recipients: string[];
+  title: string;
+  outbound: Array<{ id: string | null; text: string }>;
+}
+
+/**
+ * Parse the bounded JSON payload returned by the verification eval from the
+ * logged-in messages page. The daemon prints `compactJson(result)`, so the
+ * output is either a JSON object string or (if the eval returned a string) a
+ * JSON-encoded string that decodes to the JSON object string. A truncated or
+ * malformed payload returns null and the send ends terminal `sent_unverified`.
+ */
+export function parseVerificationPayload(raw: unknown): MessagesVerificationPayload | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed === '') return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  if (typeof value === 'string') {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return null;
+    }
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const recipientsRaw = Array.isArray(record.recipients) ? record.recipients : [];
+  const recipients = recipientsRaw.filter((entry): entry is string => typeof entry === 'string');
+  const title = typeof record.title === 'string' ? record.title : '';
+  const outboundRaw = Array.isArray(record.outbound) ? record.outbound : [];
+  const outbound: Array<{ id: string | null; text: string }> = [];
+  for (const entry of outboundRaw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const bubble = entry as Record<string, unknown>;
+    if (typeof bubble.text !== 'string') continue;
+    const id = typeof bubble.id === 'string' && MESSAGE_ID_PATTERN.test(bubble.id) ? bubble.id : null;
+    outbound.push({ id, text: bubble.text });
+  }
+  return { recipients, title, outbound };
+}
+
+/** Verify the bounded payload from the same-tab eval against the approved draft. */
+export function verifyMessageInPayload(
+  payload: MessagesVerificationPayload,
+  input: MessagesVerificationInput
+): MessagesVerificationResult {
+  const missing = (reason: string): MessagesVerificationResult => ({
+    found: false,
+    threadUrl: null,
+    conversationId: null,
+    messageId: null,
+    reason
+  });
+
+  const wantedMessage = normalizeMessage(input.messageText);
+  const wantedRecipient = normalizeName(input.recipientName);
+  const wantedTitle = normalizeSpace(input.listingTitle);
+  if (!wantedMessage || !wantedRecipient || !wantedTitle) return missing('incomplete_draft');
+  if (payload.recipients.length === 0 && payload.title === '' && payload.outbound.length === 0) {
+    return missing('empty_page');
+  }
+
+  const sawRecipient = payload.recipients.some((entry) => normalizeName(entry).includes(wantedRecipient));
+  if (!sawRecipient) return missing('recipient_not_found');
+
+  if (!normalizeSpace(payload.title).includes(wantedTitle)) {
+    return missing('listing_title_not_found');
+  }
+
+  for (const bubble of payload.outbound) {
+    if (normalizeMessage(bubble.text) !== wantedMessage) continue;
+    return {
+      found: true,
+      threadUrl: MESSAGES_URL,
+      conversationId: null,
+      messageId: bubble.id ?? null,
+      reason: null
+    };
+  }
+  return missing('message_text_not_found');
+}
+
 /** Parse one messages-page HTML snapshot and look for the approved thread. */
 export function verifyMessageInThreads(
   html: string,
