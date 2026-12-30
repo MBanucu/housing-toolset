@@ -98,7 +98,7 @@ test('MCP initialize, notifications/initialized and tools/list', async () => {
 		const listed = await client.request('tools/list');
 		assert.equal(listed.error, undefined);
 		const names = (listed.result.tools as Array<{ name: string }>).map((tool) => tool.name);
-		assert.deepEqual(names, ['status', 'list', 'show', 'prepare', 'approve', 'send']);
+		assert.deepEqual(names, ['status', 'list', 'show', 'prepare', 'approve', 'send', 'verify', 'thread']);
 		for (const tool of listed.result.tools as Array<{ inputSchema: { type: string } }>) {
 			assert.equal(tool.inputSchema.type, 'object');
 		}
@@ -146,6 +146,12 @@ test('MCP tools prepare, show, approve, list, status and the send placeholder', 
 		assert.equal(shown.isError, false);
 		assert.equal(shown.payload.request.id, id);
 		assert.equal(shown.payload.audit.length, 1);
+
+		const thread = await client.call('thread', { id });
+		assert.equal(thread.isError, false);
+		assert.equal(thread.payload.state, 'prepared');
+		assert.equal(thread.payload.verified, false);
+		assert.equal(thread.payload.threadUrl, null);
 
 		// No tool auto-approves: sending a prepared draft fails validation.
 		const sendPrepared = await client.call('send', { id });

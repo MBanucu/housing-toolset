@@ -10,20 +10,30 @@ export type TransportOptions = {
 };
 
 export const DEFAULT_MCP_COMMAND = "ssh";
-export const DEFAULT_MCP_ARGS = [
-  "-o",
-  "BatchMode=yes",
-  "-o",
-  "ConnectTimeout=10",
-  "nixos",
-  "npx",
-  "--yes",
-  "@browsermcp/mcp@latest",
-];
+export const DEFAULT_MCP_HOST = "nixos";
+
+export function defaultMcpArgs(host: string = DEFAULT_MCP_HOST): string[] {
+  return [
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=10",
+    host,
+    "npx",
+    "--yes",
+    "@browsermcp/mcp@latest",
+  ];
+}
+
+export const DEFAULT_MCP_ARGS = defaultMcpArgs();
 
 export function resolveMcpCommand(env: NodeJS.ProcessEnv = process.env): { command: string; args: string[] } {
   const command = env.HOUSING_TOOLSET_MCP_COMMAND || DEFAULT_MCP_COMMAND;
-  let args = DEFAULT_MCP_ARGS;
+  const host = (env.BROWSERMCP_HOST || DEFAULT_MCP_HOST).trim() || DEFAULT_MCP_HOST;
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(host)) {
+    throw new BrowserWorkerError("validation_error", "BROWSERMCP_HOST must be a hostname or SSH alias");
+  }
+  let args = defaultMcpArgs(host);
   if (env.HOUSING_TOOLSET_MCP_ARGS) {
     const parsed = JSON.parse(env.HOUSING_TOOLSET_MCP_ARGS);
     if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === "string")) {

@@ -89,6 +89,27 @@ const TOOLS = [
 			required: ['id'],
 			additionalProperties: false
 		}
+	},
+	{
+		name: 'verify',
+		description:
+			'Placeholder for thread verification. Validates the request and returns verify_adapter_not_implemented without changing state.',
+		inputSchema: {
+			type: 'object',
+			properties: { id: { type: 'string' } },
+			required: ['id'],
+			additionalProperties: false
+		}
+	},
+	{
+		name: 'thread',
+		description: 'Show recorded thread verification evidence for one request.',
+		inputSchema: {
+			type: 'object',
+			properties: { id: { type: 'string' } },
+			required: ['id'],
+			additionalProperties: false
+		}
 	}
 ] as const;
 
@@ -171,6 +192,39 @@ async function callTool(name: string, rawArgs: unknown): Promise<Record<string, 
 				'the guarded send adapter is not available in this build; live sending stays blocked and the request was not changed',
 				{ id: record.id, state: record.state }
 			);
+		}
+		case 'verify': {
+			const record = db().get(args.id as string);
+			if (!record) {
+				throw new HousingToolsetError('not_found', `no request with id ${String(args.id)}`, { id: args.id });
+			}
+			assertTransition(record.state, 'verified');
+			throw new HousingToolsetError(
+				'verify_adapter_not_implemented',
+				'the thread verification adapter is not implemented in this issue; the request was not changed',
+				{ id: record.id, state: record.state }
+			);
+		}
+		case 'thread': {
+			const record = db().get(args.id as string);
+			if (!record) {
+				throw new HousingToolsetError('not_found', `no request with id ${String(args.id)}`, { id: args.id });
+			}
+			return {
+				ok: true,
+				id: record.id,
+				state: record.state,
+				platform: record.platform,
+				listingId: record.listing_id,
+				recipient: record.recipient_name,
+				verified: record.state === 'verified',
+				threadUrl: record.verified_thread_url,
+				conversationId: record.conversation_id,
+				platformMessageId: record.platform_message_id,
+				sentAt: record.sent_at,
+				verifiedAt: record.verified_at,
+				lastError: record.last_error
+			};
 		}
 		default:
 			throw new HousingToolsetError('validation_error', `unknown tool: ${name}`);

@@ -1,25 +1,102 @@
 # housing-toolset
 
-Tools for Michael's housing search and Jobcenter paperwork support: read Karlsruhe housing listings, prepare Mietangebot requests, obtain Michael's explicit approval, send only through the guarded path, and verify every sent message in the platform's own thread.
+Tools for Michael's housing search and Jobcenter paperwork support: read Karlsruhe housing listings, prepare Mietangebot requests, obtain Michael's explicit approval, send only through the reviewed guarded path, and verify every sent message in the platform's own thread.
 
-## Status
+> **Live sends are blocked.** The guarded send paths are not to be used for a real housing message until they have been reviewed and verified and Michael has explicitly given the go-ahead for a live test. All repository tests are offline: no real browser, SSH host, Chrome profile, network call, platform account or housing message is used.
 
-Building the toolset from the seven issues decided in poll #56. The guarded send path is not ready for live messages until it has been reviewed and verified.
+## Requirements and installation
 
-## Kleinanzeigen read adapter (issue 3)
+- Node.js **22.18 or newer** (Node 26 is used in CI). TypeScript sources run directly with Node's type stripping; there are no runtime dependencies.
+- No `npm install` is needed for the tests or CLI; the repository uses Node built-ins (`node:sqlite`, `node:test`, `node:assert`).
+- A Unix-like system with a Unix domain socket for the browser worker (`~/.local/share/housing-toolset` by default).
+- For live browser work only: SSH access to the NixOS host that runs Chrome and Browser MCP (`BROWSERMCP_HOST`, default `nixos`). Do not use this for tests.
 
-`src/platforms/kleinanzeigen/` is read-only. It parses saved public HTML into JSON and does no network, browser, login or send work.
+```sh
+git clone https://github.com/MBanucu/housing-toolset.git
+cd housing-toolset
+node --version          # must be >= 22.18
+npm run verify          # full offline test suite
+```
 
-- `parseSearchHtml(html, options?)` — returns the ad cards of a public search page (`adId`, canonical URL, title, short description, location, size, rooms, price, seller type, image) and the next-page URL.
-- `parseListingHtml(html)` — returns one listing: `adId`, poster type, title, description, poster name, location, rent figures and deposit when parseable from the text, and the state flags `isLoggedIn`, `hasLoginGate`, `hasContactForm`, `hasCsrfMeta`. It never returns a CSRF token value.
-- `parseListingUrl` / `canonicalizeListingUrl` / `extractAdId` — accept only `kleinanzeigen.de` hosts and `/s-anzeige/<slug>/<id>-<cat>-<loc>` paths; reject other hosts.
-- `classifyKarlsruheLocation` — returns `karlsruhe_city`, `outside` or `unknown`. It rejects Pfinztal, Ettlingen, Rheinstetten, Stutensee and other towns, rejects a postcode outside 76131-76229, and treats a bare postcode without city evidence as `unknown`.
+## Quick start
 
-Rules kept from the findings:
+Read-only ledger and request status:
 
-- Kleinanzeigen has no public API. `robots.txt` disallows `/messages/`, `/m-nachrichten.html` and `/m-einloggen*`.
-- Internal page endpoints (`/s-anbieter-kontaktieren.json`, `gateway.kleinanzeigen.de/...`, `/api/v1/public/...`) are not a contract. Do not call them directly. The later guarded send (issue 4) uses the logged-in browser's own contact form through the worker.
-- Tests run offline against `fixtures/kleinanzeigen/` and synthetic HTML. No network, browser or account is used.
+```sh
+node src/cli.ts status --json
+node src/cli.ts list --state prepared --json
+node src/cli.ts show <id> --json
+```
+
+Browser worker status and lifecycle (no real browser is contacted until a browser operation is requested):
+
+```sh
+node src/browser/cli.ts status --json
+node src/browser/cli.ts stop --json
+```
+
+Prepare a draft (before any approval; nothing is sent):
+
+```sh
+node src/cli.ts prepare --platform kleinanzeigen   --listing-url https://www.kleinanzeigen.de/s-anzeige/example/3607062728-199-9187   --listing-id 3607062728 --recipient "S.B" --purpose mietangebot   --message-file message.txt --actor hermes --json
+```
+
+After Michael has explicitly approved that exact draft (see `docs/workflow.md`):
+
+```sh
+node src/cli.ts approve <id> --approval-ref "room-message-<id>" --approver Michael   --message-sha256 <sha256 from prepare/show> --listing-id 3607062728 --actor hermes --json
+node src/cli.ts send <id> --json
+node src/cli.ts verify <id> --json
+node src/cli.ts thread <id> --json
+```
+
+The full agent procedure, exact German Mietangebot text template and pre-send checklist are in [`.agents/skills/housing-toolset/SKILL.md`](.agents/skills/housing-toolset/SKILL.md). Detailed documentation is in [`docs/architecture.md`](docs/architecture.md) and [`docs/workflow.md`](docs/workflow.md).
+
+## MCP server
+
+`node src/mcp-server.ts` is a dependency-free stdio MCP server speaking newline-delimited JSON-RPC 2.0 (protocol version `2025-06-18`). Tools are called with `tools/call`:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"status","arguments":{}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list","arguments":{"state":"prepared"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"show","arguments":{"id":"<id>"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"prepare","arguments":{"platform":"kleinanzeigen","listingUrl":"https://www.kleinanzeigen.de/s-anzeige/example/3607062728-199-9187","listingId":"3607062728","recipientName":"S.B","purpose":"mietangebot","messageText":"<exact text>","actor":"hermes"}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"approve","arguments":{"id":"<id>","approvalRef":"room-message-<id>","approver":"Michael","messageSha256":"<sha256>","listingId":"3607062728","actor":"hermes"}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"send","arguments":{"id":"<id>"}}}
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"verify","arguments":{"id":"<id>"}}}
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"thread","arguments":{"id":"<id>"}}}
+```
+
+`tools/list` returns the tool schemas. Tool results contain JSON text (and `structuredContent`); failures use `isError: true` with `{ "ok": false, "error": { "code", "message", "details" } }`. Only JSON-RPC messages go to stdout; diagnostics go to stderr. `approve` always requires an explicit approval reference, approver and matching message hash; no tool approves automatically.
+
+## Environment variables
+
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `HOUSING_TOOLSET_HOME` | State directory for the ledger, browser-worker socket/lock/state/log and SQLite database. Created with mode `0700`; database and socket are `0600`. | `~/.local/share/housing-toolset` |
+| `BROWSERMCP_HOST` | SSH host or alias where Browser MCP and Chrome run for the browser worker. Must be a plain hostname/alias (no leading `-`). | `nixos` |
+| `HOUSING_TOOLSET_IDLE_MS` | Idle timeout before the browser worker shuts down; set by the client or environment. | `600000` (10 minutes) |
+| `HOUSING_TOOLSET_MCP_COMMAND` | Test override for the executable that starts Browser MCP (for example `node`). Never point this at a real browser in tests. | `ssh` |
+| `HOUSING_TOOLSET_MCP_ARGS` | Test override as a JSON array of strings; replaces the default SSH/npx arguments completely. | `["-o","BatchMode=yes","-o","ConnectTimeout=10","<host>","npx","--yes","@browsermcp/mcp@latest"]` |
+
+State files under `HOUSING_TOOLSET_HOME`:
+
+- `ledger.sqlite` — requests, approval binding, terminal states and append-only audit events.
+- `worker.sock` — Unix socket for the persistent browser worker (mode `0600`).
+- `worker.lock` — atomic pid/start-time lock; stale locks from dead pids are recovered.
+- `worker.state.json` — persisted worker pid, sessions, owned tab, `awaiting_human`, cleanup failure and last error.
+- `worker.log` — operational metadata only; never commands, URLs, cookies, tokens or secrets.
+
+## Agent skill: make it discoverable
+
+The shared skill for Hermes, Muse, freebuff-26 and freebuff-27 lives at `.agents/skills/housing-toolset/SKILL.md`. Link it into an agent workspace without modifying another repository, for example:
+
+```sh
+mkdir -p /path/to/agent-workspace/.agents/skills
+ln -s /path/to/housing-toolset/.agents/skills/housing-toolset       /path/to/agent-workspace/.agents/skills/housing-toolset
+```
+
+Use the same link/copy pattern for any Hermes profile skills directory. Do not edit another repository just to install the skill; keep the canonical copy in `housing-toolset` and link to it.
 
 ## Kleinanzeigen guarded send (issue 4)
 
@@ -86,109 +163,51 @@ Tests: `tests/wg-gesucht/send.test.ts` calls `runGuardedSend` with injected fake
 
 ## Safety rules
 
-- Search and read listings freely.
-- Never send an application, Mietangebot request, or other message without a prepared draft, a matching explicit approval reference, and an idempotency check.
-- Never contact the same landlord, listing, and purpose twice by accident.
-- Never store platform passwords, cookies, 2FA codes, or session tokens. Use only Michael's existing logged-in Chrome profile through the persistent browser worker.
-- Only listings in the city of Karlsruhe (Jobcenter Stadt Karlsruhe responsibility) may be contacted. Never sign anything, promise to take a flat, or pay anything.
-- Never solve, bypass, or retry a bot check. Hand it back to Michael.
-- Never open, reuse, or close tabs outside the acting agent's own named tab group.
+- Check only listings in the **city of Karlsruhe (Stadtkreis Karlsruhe)** — Michael's Jobcenter is Jobcenter Stadt Karlsruhe. Exclude Pfinztal, Ettlingen, Rheinstetten, Stutensee and other surrounding municipalities; treat an unknown location as needing confirmation.
+- Search and read listings freely through the toolset CLI/MCP and platform read adapters. Never call Browser MCP directly, never open or touch another agent's tab group, and never touch any tab the persistent worker does not own.
+- **Never send** an application, Mietangebot request or other message without a prepared draft, Michael's explicit approval for that exact draft and hash, and the idempotency check. Never invent an approval or reuse an approval reference for another listing or message. Never contact the same landlord/listing/purpose twice.
+- Never sign anything, promise to take a flat or room, or pay anything.
+- Ask for an unsigned, non-binding Mietangebot; the written Jobcenter **Zusicherung** must cover rent, deposit and moving costs before signing. Include the city check and the notice-period question in every request.
+- Never store, log or print passwords, cookies, CSRF token values, 2FA codes or session tokens. Use only Michael's existing logged-in Chrome profile through the worker; never import passwords or attempt to log in.
+- Never solve, tick, bypass or retry a bot check. A blocked URL/title (`human_check_required`) means stop, leave the single owned tab for Michael, post the URL/title in the room, and wait for Michael to finish the check before `resume` or `release`. If it is still blocked, send nothing.
+- Live sends stay blocked until the guarded path is reviewed and verified and Michael gives the go-ahead for a live test.
 
-## Planned layout
+## Repository layout
 
-- `src/browser/` — persistent one-tab Browser MCP worker, per-agent tab groups, lock and lifecycle (issue 1).
-- `src/core/` — SQLite ledger, audit table, draft/approval state machine (issue 2).
-- `src/platforms/kleinanzeigen/` — read adapter (issue 3) and guarded send (issue 4).
-- `src/platforms/wg-gesucht/` — read adapter and human-check handoff (issue 5) and guarded send (issue 6).
+- `src/browser/` — persistent one-tab Browser MCP worker, per-agent tab groups, lock, lifecycle and client/CLI.
+- `src/core/` — SQLite ledger, append-only audit table, draft/approval state machine, typed errors.
+- `src/platforms/kleinanzeigen/` — read-only listing/search parser, city classifier and guarded send adapter.
+- `src/platforms/wg-gesucht/` — read-only adapter, human-check detector/handoff and guarded send adapter.
 - `src/cli.ts`, `src/mcp-server.ts` — shared CLI and MCP interfaces over the core.
-- `.agents/skills/housing-toolset/` and `docs/` — shared agent skill and workflow (issue 7).
+- `.agents/skills/housing-toolset/` — shared agent skill; `docs/` — architecture and workflow.
+- `fixtures/` — sanitized offline fixtures (no cookies, session ids, CSRF values, emails or phone numbers).
+- `tests/` — offline tests with fake MCP servers, saved fixtures and temporary state directories.
 
-## Runtime
+## Request states
 
-Node.js 22.18 or newer runs the TypeScript sources directly through type stripping. Prefer the Node standard library (`node:sqlite`, `node:test`, `node:assert`) with no runtime dependencies.
+`prepared -> approved -> sending -> sent -> verified`, with terminal states `failed` and `sent_unverified`.
 
-## Browser worker (issue 1)
+- `prepared`: draft stored with exact message text and SHA-256; not approved.
+- `approved`: Michael's approval bound to the draft id, listing id, message hash, approver and timestamp.
+- `sending`: the guarded adapter is sending.
+- `sent`: the send may have reached the platform; thread verification is pending.
+- `verified`: found in the platform's own thread; thread URL/message id recorded. Terminal.
+- `sent_unverified`: the send may have happened but the thread was not found. Terminal; never retry automatically.
+- `failed`: terminal failure when nothing could have reached the platform.
 
-The persistent browser worker lives in `src/browser/`. One long-lived process holds all Browser MCP sessions, serialises browser work, and keeps one tab per operation.
+Every transition goes through `src/core/state-machine.ts`; invalid transitions are rejected. Audit events are append-only (SQLite triggers reject `UPDATE`/`DELETE`) and secret-looking metadata keys are dropped. See [docs/architecture.md](docs/architecture.md) for the full component and handoff description.
 
-Commands (prefix with `node`, or use `npm run browser --`):
+## Read adapters and browser worker
 
-- `src/browser/cli.ts status [--json]` — show worker pid, agents, active work, owned tab, orphan tab, and last error.
-- `src/browser/cli.ts run --agent <name> [--blocked <pattern>]... [--json] -- <command lines...>` — run a batch in one owned tab. Commands also come from stdin when no `--` lines are given. The client starts the worker lazily.
-- `src/browser/cli.ts resume [--json]` — clear `awaiting_human` after Michael handled the page in Chrome.
-- `src/browser/cli.ts release [--json]` — close the `awaiting_human` tab in the same session, or retry a recorded `cleanup_failed` tab and clear the block once it is gone.
-- `src/browser/cli.ts stop [--json]` — stop the worker cleanly.
+- **Kleinanzeigen read adapter (`src/platforms/kleinanzeigen/`)** — parses saved search and listing HTML, canonicalizes URLs with a host allowlist, classifies Karlsruhe locations (`karlsruhe_city`, `outside`, `unknown`), and never returns CSRF values. It is read-only; tests use sanitized fixtures.
+- **WG-Gesucht read adapter (`src/platforms/wg-gesucht/`)** — parses search and listing pages, detects `cuba.html` / "Bitte bestätigen Sie, dass Sie ein Mensch sind" human checks and returns `human_check_required` with blocked URL/title; tests use saved fixtures.
+- **Browser worker (`src/browser/`)** — one long-lived process with one persistent MCP session per validated agent (`clientInfo.name` equals the agent name), at most one owned tab globally, atomic lock, stale-lock recovery, orphan detection, cleanup failure tracking and idle/signal shutdown. `node src/browser/cli.ts {status|run|resume|release|stop} [--json]`; `run --agent <name> [--blocked <pattern>]... -- <command lines...>`. Agent names must match `^[a-z0-9][a-z0-9_-]{1,30}$`.
+- **Guarded sends** — platform adapters re-check listing liveness, host allowlist, Karlsruhe city, recipient and login state; fill the exact approved message in the logged-in contact form through the worker; never call internal endpoints; verify in the platform's own thread and record evidence. A human check stops everything and keeps one tab for Michael. Missing thread verification yields `sent_unverified` (terminal). These paths remain blocked for live use until reviewed, verified and explicitly approved by Michael.
 
-Module API: `runBrowserCommands(agent, commands, options)` from `src/browser/index.ts` (also `workerStatus`, `stopWorker`, `releaseHumanCheck`, `resumeHumanCheck`).
+## Tests
 
-State directory: `$HOUSING_TOOLSET_HOME` or `~/.local/share/housing-toolset` (mode `0700`).
-
-- `worker.sock` — Unix socket, newline JSON IPC, mode `0600`.
-- `worker.lock` — atomic exclusive lock with pid and start time; stale locks from dead pids are recovered; a second live worker exits non-zero naming the holder pid.
-- `worker.state.json` — pid, agents, active tab, `awaiting_human`, cleanup failure, and last error; enables orphan detection after a crash.
-- `worker.log` — operational metadata only (never commands, URLs, passwords, cookies, or tokens).
-
-Environment: `HOUSING_TOOLSET_HOME`, `HOUSING_TOOLSET_IDLE_MS` (default 600000), `HOUSING_TOOLSET_MCP_COMMAND` and `HOUSING_TOOLSET_MCP_ARGS` (JSON array) to override the default `ssh -o BatchMode=yes -o ConnectTimeout=10 nixos npx --yes @browsermcp/mcp@latest` transport for tests.
-
-Invariants:
-
-- Agent names match `^[a-z0-9][a-z0-9_-]{1,30}$`; invalid names fail before any MCP process starts.
-- One MCP session per agent, with `clientInfo.name` equal to the agent name; at most one `initialize` per agent per worker lifetime.
-- At most one worker-owned tab exists globally. Each operation calls `tab list`, closes its owned tab in the same session, and verifies removal. Callers never send `tab new`, `tab select`, or `tab close`.
-- A tab left open by a crashed worker returns `orphan_tab` with its id and URL; the worker does not open or touch anything.
-- Cleanup failure returns `cleanup_failed`, keeps the active-tab state, and blocks further operations.
-- A blocked URL pattern (for example `cuba.html`) returns `human_check_required` with URL and title, keeps that single tab open, and blocks other operations until `resume` or `release`. Bot checks are never solved, bypassed, or retried.
-- Exit codes: `0` ok, `1` tool/connection error, `2` validation, `3` locked/busy, `4` orphan tab, `5` human check required, `6` cleanup failed.
-
-## Core ledger, state machine, CLI and MCP (issue 2)
-
-The core lives under `src/core/` (`ledger.ts`, `state-machine.ts`, `errors.ts`). It stores one SQLite database, `<state-dir>/ledger.sqlite`, where `<state-dir>` is `$HOUSING_TOOLSET_HOME` or `~/.local/share/housing-toolset`. The state directory is created with mode `0700` and the database with mode `0600`.
-
-### Request states
-
-`prepared -> approved -> sending -> sent -> verified`, plus the terminal states `failed` and `sent_unverified`.
-
-- `prepared`: created by `prepare` with a SHA-256 of the exact message text. The key `(platform, listing_id, purpose)` is unique; a second `prepare` for the same key returns the existing draft and reports `hashMismatch` when the text differs, without changing the stored text.
-- `approved`: written by `approve` with a non-empty approval reference and approver, and bound to the draft id, listing id, message hash, approver and timestamp. A wrong hash or listing id is rejected with `approval_mismatch`; an approval reference already bound to another draft is rejected with `approval_ref_reused`.
-- `sending`: written by `beginSend`, which requires the bound approval and checks an optional approval reference again.
-- `sent`: written by `markSent` with send metadata (conversation id, platform message id, sent time).
-- `verified`: written by `markVerified` with the platform thread URL and optional message evidence.
-- `failed`: written by `markFailed` only when nothing could have reached the platform. An uncertain post-click outcome must use `sent_unverified`.
-- `sent_unverified` is terminal and never retries automatically.
-
-Terminal states never transition again. Every state change goes through the single transition check in `src/core/state-machine.ts`; invalid transitions throw a typed `HousingToolsetError` with code `invalid_transition`. Allowed platforms (`kleinanzeigen`, `wg-gesucht`) and purposes (`mietangebot`, `viewing`, `availability_check`, `followup`) are allowlists in the same file.
-
-### Audit trail
-
-`audit_events` is append-only. Every state transition and every `recordHumanCheck` pause (blocked URL, page title, reason, actor) writes one row with previous state, new state, event, actor, reason, sanitized metadata JSON and timestamp. SQLite triggers reject `UPDATE` and `DELETE` on the table. Metadata goes through `sanitizeMetadata`, which drops keys that look like cookies, tokens, passwords or CSRF values and truncates long strings. No cookies, tokens, passwords or CSRF values are stored.
-
-Error codes: `validation_error`, `not_found`, `duplicate_request`, `invalid_transition`, `approval_mismatch`, `approval_ref_reused`, `send_adapter_not_implemented`, `verify_adapter_not_implemented`.
-
-### CLI
-
-```
-node src/cli.ts status [--json]
-node src/cli.ts list [--state <state>] [--json]
-node src/cli.ts show <id> [--json]
-node src/cli.ts prepare --platform <p> --listing-url <url> --listing-id <id> --recipient <name> \
-    --purpose <purpose> (--message <text> | --message-file <path>) [--actor <name>] [--json]
-node src/cli.ts approve <id> --approval-ref <ref> --approver <name> --message-sha256 <hash> \
-    [--listing-id <id>] [--actor <name>] [--json]
-node src/cli.ts send <id> [--json]     # placeholder: validates and exits non-zero, no state change
-node src/cli.ts verify <id> [--json]   # placeholder: validates and exits non-zero, no state change
+```sh
+npm run verify
 ```
 
-Exit codes: `0` ok, `2` validation error or bad usage, `3` not found, `4` state or approval conflict (including a changed message hash on a duplicate `prepare`), `5` adapter not implemented. Errors print `error <code>: <message>` on stderr, and one JSON object on the last stderr line when `--json` is given. `send` returns `send_adapter_not_implemented` or `verify_adapter_not_implemented` until issues 4 and 6 add the guarded platform adapters; the request state is never changed by the placeholders.
-
-### MCP server
-
-```
-node src/mcp-server.ts
-```
-
-A dependency-free MCP stdio server: newline-delimited JSON-RPC 2.0 on stdin/stdout, protocol version `2025-06-18`, `initialize`, `notifications/initialized`, `ping`, `tools/list` and `tools/call`. It exposes the tools `status`, `list`, `show`, `prepare`, `approve` and the `send` placeholder. `approve` requires the explicit `id`, `approvalRef`, `approver` and `messageSha256`; no tool approves automatically. Tool results are JSON text (and `structuredContent`); tool failures are returned with `isError: true` and `{ ok: false, error: { code, message, details } }`. Only JSON-RPC messages go to stdout; diagnostics go to stderr.
-
-### Tests
-
-`npm run verify` runs `node --test` over `tests/core/*.test.ts` with temporary state directories, no browser, no SSH and no network.
-
+`npm run verify` runs `node --test` and covers the browser worker with a fake MCP server, the core ledger/CLI/MCP with temporary state directories, the Kleinanzeigen parser against sanitized fixtures, the WG-Gesucht adapter/handoff, and the documentation checks. Nothing in the test suite uses the real browser, SSH host, Chrome profile, network, platform account or a real housing message.
