@@ -1,0 +1,96 @@
+<!doctype html>
+<!--
+  Sanitized WG-Gesucht conversation-thread fixture for offline tests.
+  Structure follows the logged-in thread page checked read-only on 2026-12-30
+  (`/nachricht.html?nachrichten-id=<id>`): ad card with
+  span.conversation_ad_card_title, div#messages_container with one
+  div.last_message_selector per message (div#last_message_id_<id>.message;
+  our own messages add class my_message), div.message_content.message_text,
+  div#message_timestamp.latest_message_timestamp, and hidden
+  input#conversation_id. Conversation id, message ids, timestamps and message
+  texts are synthetic. No account name or email, cookies, CSRF values or
+  tokens are included.
+-->
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <title>Nachrichten von :: WG-Gesucht.de ::</title>
+</head>
+<body>
+  <div id="master_wrapper" class="position-relative">
+    <div id="site_wrapper" class="container">
+      <div id="main_content" class="row">
+        <div id="main_column" class="col-xs-12 col-md-8 col-md-push-4">
+          <div class="row mb20">
+            <div class="col-xs-12 applied_tags_wrapper">
+            </div>
+          </div>
+          <div class="conversation_ad_card p20 mb50 font-xs-12px">
+            <div class="vertical-align-center justify-content-space-between">
+              <div>
+                <span class="conversation_ad_card_title hidden-xs">12 m2 – Helles WG-Zimmer in der Weststadt | 3er-WG im Neustart | 350 €</span>
+                <br class="hidden-sm hidden-md hidden-lg">
+                <div class="ml10">
+                  <b>Anzeige</b><br>
+                  <span class="hidden-xs">Jonas Huber</span>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div id="messages_container" class="position-relative">
+            <h1 class="sr-only">Nachrichten</h1>
+            <div class="last_message_selector mb20">
+              <div class="row">
+                <div class="col-xs-10 col-sm-11">
+                  <div id="last_message_id_900000001" class="message my_message mb5">
+                    <div class="message_content message_text" data-user_id="100001">Guten Tag,
+ich interessiere mich für Ihre Anzeige.</div>
+                  </div>
+                  <div id="message_timestamp" class="latest_message_timestamp text-right">
+                    <span class="latest_my_message_timestamp">29.12.2026</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="last_message_selector mb20">
+              <div class="row">
+                <div class="col-xs-12 col-sm-1">
+                  <img class="conversation_profile_image cursor-pointer mini_profile mb10" data-user_id="200002" alt="">
+                </div>
+                <div class="col-xs-10 col-sm-11">
+                  <div id="last_message_id_900000002" class="message border-rounded-5px mb10">
+                    <div class="message_content message_text" data-user_id="200002">Guten Tag, das Zimmer ist noch frei.</div>
+                  </div>
+                  <div id="message_timestamp" class="latest_message_timestamp">29.12.2026</div>
+                </div>
+              </div>
+            </div>
+            <div class="last_message_selector mb20">
+              <div class="row">
+                <div class="col-xs-offset-2 col-xs-10 col-sm-offset-1 col-sm-11">
+                  <div id="last_message_id_900000003" class="message my_message mb5">
+                    <div class="message_content message_text" data-user_id="100001">Guten Tag,<br><br>ich interessiere mich für Ihr Zimmer in der Moningerstraße 15.<br><br>Mit freundlichen Grüßen<br>Michael Banucu</div>
+                  </div>
+                  <div id="message_timestamp" class="latest_message_timestamp text-right">
+                    <span class="latest_my_message_timestamp">30.12.2026</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div id="last_message_id"></div>
+          <div class="send_message_wrapper conversation_action_buttons_wrapper pl15 pl-xs-0 pt5">
+            <form id="message_input_container">
+              <div class="message_input_wrapper px-xs-15">
+                <label class="ml-xs-10">Nachricht schreiben:</label>
+                <textarea id="message_input" class="form-control wgg_input no-resize"></textarea>
+                <input id="conversation_id" type="hidden" value="123450007">
+              </div>
+            </form>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

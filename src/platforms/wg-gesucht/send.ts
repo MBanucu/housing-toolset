@@ -11,8 +11,12 @@
 //
 // Live sending stays blocked until this path is reviewed and verified against
 // a real logged-in session. Tests use an injected worker port and saved HTML.
-// The selectors below and the thread markup read by `messages.ts` are
-// synthetic and must be checked against a real logged-in page first.
+// The contact link, message field and submit button selectors below were
+// checked read-only against the logged-in WG-Gesucht pages on 2026-12-30.
+// The thread-page markup read by `messages.ts` was checked read-only on the
+// logged-in account on 2026-12-30. Live wiring must open the thread page
+// (`/nachricht.html?nachrichten-id=<id>`) for verification, not only the
+// conversation list at `/nachrichten.html`.
 
 import { detectHumanCheck, HUMAN_CHECK_MESSAGE, HUMAN_CHECK_URL_PATTERNS } from './human-check.ts';
 import { HousingToolsetError } from '../../core/errors.ts';
@@ -24,11 +28,13 @@ import { tryParseListingUrl } from './url.ts';
 
 export const MESSAGES_URL = 'https://www.wg-gesucht.de/nachrichten.html';
 
-// Synthetic selectors for the logged-in contact form. They must be verified
-// against the real page before live sending is enabled.
-export const CONTACT_LINK_SELECTOR = 'a.wgg-btn-primary[href*="nachricht-senden"]';
-export const MESSAGE_FIELD_SELECTOR = '#message-text';
-export const SUBMIT_BUTTON_SELECTOR = '#message-send-button';
+// Selectors checked read-only on the logged-in WG-Gesucht pages on 2026-12-30:
+// the listing's "Nachricht senden" links carry wgg-btn-primary and point to
+// /nachricht-senden/<slug>.<id>.html; the contact page has form#messenger_form
+// with textarea#message_input (name=content) and a submit button.
+export const CONTACT_LINK_SELECTOR = "a.wgg-btn-primary[href*='nachricht-senden']";
+export const MESSAGE_FIELD_SELECTOR = '#message_input';
+export const SUBMIT_BUTTON_SELECTOR = '#messenger_form button[type=submit]';
 
 // The worker stops the batch, keeps the single tab open and returns
 // human_check_required when one of these URL patterns is reached.
@@ -96,9 +102,10 @@ export function detectLoginWall(text: string): boolean {
 export function buildSendCommands(listingUrl: string, messageText: string): string[] {
 	return [
 		`goto ${listingUrl}`,
-		`click ${CONTACT_LINK_SELECTOR}`,
-		`type ${MESSAGE_FIELD_SELECTOR} ${JSON.stringify(messageText)}`,
-		`click ${SUBMIT_BUTTON_SELECTOR}`
+		`click ${JSON.stringify(CONTACT_LINK_SELECTOR)}`,
+		'wait 3000',
+		`fill ${JSON.stringify(MESSAGE_FIELD_SELECTOR)} ${JSON.stringify(messageText)}`,
+		`click ${JSON.stringify(SUBMIT_BUTTON_SELECTOR)}`
 	];
 }
 

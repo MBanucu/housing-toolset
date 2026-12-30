@@ -27,9 +27,11 @@ import {
 const ROOT = join(import.meta.dirname, '..', '..');
 const LISTING_FIXTURE = readFileSync(join(ROOT, 'fixtures', 'wg-gesucht', 'listing-weststadt.html'), 'utf8');
 const CUBA_FIXTURE = readFileSync(join(ROOT, 'fixtures', 'wg-gesucht', 'cuba.html'), 'utf8');
+const CONTACT_FIXTURE = readFileSync(join(ROOT, 'fixtures', 'wg-gesucht', 'contact-weststadt.html'), 'utf8');
+const THREAD_FIXTURE = readFileSync(join(ROOT, 'fixtures', 'wg-gesucht', 'thread.html'), 'utf8');
 const LISTING_URL = 'https://www.wg-gesucht.de/wg-zimmer-in-Karlsruhe-Weststadt.14491385.html';
 const LISTING_ID = '14491385';
-const RECIPIENT = 'Jonas';
+const RECIPIENT = 'Jonas Huber';
 const LISTING_TITLE = '12 m2 – Helles WG-Zimmer in der Weststadt | 3er-WG im Neustart | 350 €';
 const MESSAGE = [
 	'Guten Tag,',
@@ -40,7 +42,7 @@ const MESSAGE = [
 	'Michael Banucu'
 ].join('\n');
 const SECRET_SENTINEL = 'SECRET-CSRF-VALUE-123';
-const SENT_AT = '2026-12-30T09:30:00Z';
+const SENT_AT = '30.12.2026';
 
 function loggedInListing(html = LISTING_FIXTURE): string {
 	let out = html.replace("var logged_in = '';", "var logged_in = '12345';");
@@ -68,34 +70,43 @@ function messagesPage(
 		direction?: string;
 		conversationId?: string;
 		messageId?: string;
-		threadUrl?: string;
 		sentAt?: string | null;
 	}>
 ): string {
-	const items = threads
-		.map((thread, index) => {
-			const conv = thread.conversationId ?? `conv-${String(index + 1).padStart(4, '0')}`;
-			const msgId = thread.messageId ?? `msg-${String(index + 1).padStart(4, '0')}`;
-			const url = thread.threadUrl ?? `https://www.wg-gesucht.de/nachrichten.html?conversationId=${conv}`;
-			const sentAt = thread.sentAt === undefined ? SENT_AT : thread.sentAt;
-			const timeAttr = sentAt === null ? '' : ` data-sent-at="${sentAt}"`;
-			const timeTag = sentAt === null ? '' : `<time datetime="${sentAt}">30.12.2026, 09:30</time>`;
-			return `<li class="message-thread" data-conversation-id="${conv}" data-thread-url="${url}">
-  <span class="message-thread--poster">${escapeHtml(thread.recipient ?? RECIPIENT)}</span>
-  <span class="message-thread--ad-title">${escapeHtml(thread.title ?? LISTING_TITLE)}</span>
-  <div class="message-thread--messages">
-    <div class="message-item" data-message-id="${msgId}" data-direction="${thread.direction ?? 'outgoing'}"${timeAttr}>${timeTag}${messageHtml(thread.message ?? MESSAGE)}</div>
-  </div>
-</li>`;
-		})
-		.join('\n');
-	return `<html><head><title>Nachrichten</title></head><body><ul id="message-threads">${items}</ul></body></html>`;
+	if (threads.length === 0) {
+		return '<html><head><title>Nachrichten</title></head><body><div id="messages_container"></div></body></html>';
+	}
+	const main = threads[0];
+	const conv = main.conversationId ?? '123450007';
+	const msgId = main.messageId ?? '900000042';
+	const recipient = escapeHtml(main.recipient ?? RECIPIENT);
+	const title = escapeHtml(main.title ?? LISTING_TITLE);
+	const msg = main.message ?? MESSAGE;
+	const direction = main.direction ?? 'outgoing';
+	const sentAt = main.sentAt === undefined ? SENT_AT : main.sentAt;
+	const msgClass = direction === 'incoming' ? 'message border-rounded-5px mb10' : 'message my_message mb5';
+	const timestampBlock =
+		sentAt === null
+			? ''
+			: direction === 'incoming'
+				? `<div id="message_timestamp" class="latest_message_timestamp">${escapeHtml(sentAt)}</div>`
+				: `<div id="message_timestamp" class="latest_message_timestamp text-right"><span class="latest_my_message_timestamp">${escapeHtml(sentAt)}</span></div>`;
+	return `<!doctype html><html><head><title>Nachrichten von :: WG-Gesucht.de ::</title></head><body>
+<div class="conversation_ad_card p20 mb50 font-xs-12px"><div><span class="conversation_ad_card_title hidden-xs">${title}</span><div class="ml10"><b>Anzeige</b><br><span class="hidden-xs">${recipient}</span></div></div></div>
+<div id="messages_container" class="position-relative"><h1 class="sr-only">Nachrichten</h1>
+  <div class="last_message_selector mb20"><div class="row"><div class="col-xs-10 col-sm-11">
+    <div id="last_message_id_${msgId}" class="${msgClass}"><div class="message_content message_text" data-user_id="100001">${messageHtml(msg)}</div></div>
+    ${timestampBlock}
+  </div></div></div>
+</div>
+<div class="send_message_wrapper"><form id="message_input_container"><input id="conversation_id" type="hidden" value="${conv}"></form></div>
+</body></html>`;
 }
 
 type BatchKind = 'open' | 'send' | 'verify' | 'other';
 
 function batchKind(commands: string[]): BatchKind {
-	if (commands.some((line) => line.startsWith(`click ${CONTACT_LINK_SELECTOR}`))) return 'send';
+	if (commands.some((line) => line.startsWith(`click ${JSON.stringify(CONTACT_LINK_SELECTOR)}`))) return 'send';
 	if (commands.some((line) => line.startsWith('goto ')) && commands.some((line) => line.includes('nachrichten.html'))) {
 		return 'verify';
 	}
@@ -195,23 +206,23 @@ test('happy path: approved draft is filled, sent, then verified in the messages 
 			worker,
 			pages: makePages(
 				{ status: 200, html: loggedInListing() },
-				{ status: 200, html: messagesPage([{ conversationId: 'conv-0007', messageId: 'msg-0042' }]) }
+				{ status: 200, html: messagesPage([{ conversationId: '123450007', messageId: '900000042' }]) }
 			)
 		});
 
 		assert.equal(result.ok, true);
 		assert.equal(result.status, 'verified');
-		assert.equal(result.threadUrl, MESSAGES_URL + '?conversationId=conv-0007');
-		assert.equal(result.conversationId, 'conv-0007');
-		assert.equal(result.messageId, 'msg-0042');
+		assert.equal(result.threadUrl, 'https://www.wg-gesucht.de/nachricht.html?nachrichten-id=123450007');
+		assert.equal(result.conversationId, '123450007');
+		assert.equal(result.messageId, '900000042');
 		assert.equal(result.messageTimestamp, SENT_AT);
 		assert.equal(result.title, LISTING_TITLE);
 
 		const record = h.ledger.get(h.id)!;
 		assert.equal(record.state, 'verified');
 		assert.equal(record.verified_thread_url, result.threadUrl);
-		assert.equal(record.conversation_id, 'conv-0007');
-		assert.equal(record.platform_message_id, 'msg-0042');
+		assert.equal(record.conversation_id, '123450007');
+		assert.equal(record.platform_message_id, '900000042');
 		assert.equal(record.sent_at, SENT_AT);
 
 		const events = h.ledger.auditEvents(h.id).map((event) => event.event);
@@ -221,8 +232,10 @@ test('happy path: approved draft is filled, sent, then verified in the messages 
 		assert.deepEqual([...new Set(calls.map((call) => call.agent))], ['freebuff-26']);
 		assert.equal(sends().length, 1);
 		assert.deepEqual(sends()[0].commands, buildSendCommands(LISTING_URL, MESSAGE));
-		assert.ok(sends()[0].commands.includes(`type ${MESSAGE_FIELD_SELECTOR} ${JSON.stringify(MESSAGE)}`));
-		assert.ok(sends()[0].commands.includes(`click ${SUBMIT_BUTTON_SELECTOR}`));
+		assert.ok(sends()[0].commands.includes('wait 3000'));
+		assert.ok(sends()[0].commands.includes(`fill ${JSON.stringify(MESSAGE_FIELD_SELECTOR)} ${JSON.stringify(MESSAGE)}`));
+		assert.ok(sends()[0].commands.includes(`click ${JSON.stringify(SUBMIT_BUTTON_SELECTOR)}`));
+		assert.ok(!sends()[0].commands.some((line) => line.startsWith('type ')));
 		const open = calls.find((call) => call.kind === 'open')!;
 		assert.deepEqual(open.commands, [`goto ${LISTING_URL}`, 'get text']);
 		const verify = calls.find((call) => call.kind === 'verify')!;
@@ -651,17 +664,27 @@ test('worker error before send fails the request; error in the send batch is unc
 	}
 });
 
-test('messages parser matches recipient, title, exact text and timestamp and rejects other hosts', () => {
+test('messages parser matches checked thread markup and exact approved text', () => {
 	const input = { recipientName: RECIPIENT, listingTitle: LISTING_TITLE, messageText: MESSAGE };
 	const found = verifyMessageInThreads(
-		messagesPage([{ conversationId: 'conv-0001', messageId: 'msg-0002' }]),
+		messagesPage([{ conversationId: '123450001', messageId: '900000002' }]),
 		input
 	);
 	assert.equal(found.found, true);
-	assert.equal(found.threadUrl, 'https://www.wg-gesucht.de/nachrichten.html?conversationId=conv-0001');
-	assert.equal(found.conversationId, 'conv-0001');
-	assert.equal(found.messageId, 'msg-0002');
+	assert.equal(found.threadUrl, 'https://www.wg-gesucht.de/nachricht.html?nachrichten-id=123450001');
+	assert.equal(found.conversationId, '123450001');
+	assert.equal(found.messageId, '900000002');
 	assert.equal(found.messageTimestamp, SENT_AT);
+
+	// Sanitized fixture of the logged-in thread page checked read-only on 2026-12-30.
+	const fromFixture = verifyMessageInThreads(THREAD_FIXTURE, input);
+	assert.equal(fromFixture.found, true);
+	assert.equal(fromFixture.threadUrl, 'https://www.wg-gesucht.de/nachricht.html?nachrichten-id=123450007');
+	assert.equal(fromFixture.conversationId, '123450007');
+	assert.equal(fromFixture.messageId, '900000003');
+	assert.equal(fromFixture.messageTimestamp, SENT_AT);
+	const threadBody = THREAD_FIXTURE.replace(/<!--[\s\S]*?-->/g, '');
+	assert.doesNotMatch(threadBody, /csrf|token|cookie|PHPSESSID|@/i);
 
 	const otherRecipient = verifyMessageInThreads(messagesPage([{ recipient: 'A.B' }]), input);
 	assert.equal(otherRecipient.found, false);
@@ -679,34 +702,62 @@ test('messages parser matches recipient, title, exact text and timestamp and rej
 	assert.equal(missingTimestamp.found, false);
 	assert.equal(missingTimestamp.reason, 'message_timestamp_missing');
 
-	const badTimestamp = verifyMessageInThreads(
-		messagesPage([{ sentAt: null }]).replace(
-			'data-direction="outgoing">',
-			'data-direction="outgoing" data-sent-at="yesterday">'
-		),
-		input
-	);
+	const badTimestamp = verifyMessageInThreads(messagesPage([{ sentAt: 'yesterday' }]), input);
 	assert.equal(badTimestamp.found, false);
 	assert.equal(badTimestamp.reason, 'message_timestamp_missing');
 
-	const badHost = verifyMessageInThreads(
-		messagesPage([{ threadUrl: 'https://evil.example/nachrichten.html?conversationId=conv-0001' }]).replace(
-			'data-conversation-id="conv-0001"',
-			'data-conversation-id=""'
-		),
-		input
-	);
-	assert.equal(badHost.found, false);
+	const changedText = verifyMessageInThreads(messagesPage([{ message: `${MESSAGE}\nPS: anders` }]), input);
+	assert.equal(changedText.found, false);
+	assert.equal(changedText.reason, 'message_text_not_found');
 
-	const wrongPath = verifyMessageInThreads(
-		messagesPage([{ threadUrl: 'https://www.wg-gesucht.de/nachricht-senden/x.html' }]).replace(
-			'data-conversation-id="conv-0001"',
-			'data-conversation-id=""'
-		),
+	const earlierOutbound = verifyMessageInThreads(messagesPage([{ message: 'Guten Tag, ist das Zimmer noch frei?' }]), input);
+	assert.equal(earlierOutbound.found, false);
+	assert.equal(earlierOutbound.reason, 'message_text_not_found');
+
+	const missingConversationId = verifyMessageInThreads(
+		messagesPage([{}]).replace('id="conversation_id"', 'id="other_id"'),
 		input
 	);
-	assert.equal(wrongPath.found, false);
+	assert.equal(missingConversationId.found, false);
+	assert.equal(missingConversationId.reason, 'conversation_id_missing');
+
+	const missingContainer = verifyMessageInThreads(
+		messagesPage([{}]).replace('id="messages_container"', 'id="other_container"'),
+		input
+	);
+	assert.equal(missingContainer.found, false);
+	assert.equal(missingContainer.reason, 'thread_not_found');
 
 	assert.equal(verifyMessageInThreads('', input).reason, 'empty_page');
 	assert.equal(verifyMessageInThreads('<html>Hallo</html>', input).reason, 'not_a_messages_page');
+});
+
+test('contact selectors and send commands match the checked WG-Gesucht contact markup', () => {
+	// The listing fixture carries the real "Nachricht senden" anchor (wgg-btn-primary,
+	// href /nachricht-senden/<slug>.<id>.html) that CONTACT_LINK_SELECTOR targets.
+	assert.equal(CONTACT_LINK_SELECTOR, "a.wgg-btn-primary[href*='nachricht-senden']");
+	assert.match(LISTING_FIXTURE, /class="[^"]*\bwgg-btn-primary\b[^"]*"[^>]*href="https:\/\/www\.wg-gesucht\.de\/nachricht-senden\/wg-zimmer-in-Karlsruhe-Weststadt\.14491385\.html"/);
+	assert.equal(MESSAGE_FIELD_SELECTOR, '#message_input');
+	assert.equal(SUBMIT_BUTTON_SELECTOR, '#messenger_form button[type=submit]');
+
+	// Sanitized fixture of the logged-in contact page checked read-only on 2026-12-30.
+	assert.match(CONTACT_FIXTURE, /<form id="messenger_form"/);
+	assert.match(CONTACT_FIXTURE, /<label for="message_input">Nachricht schreiben:<\/label>/);
+	assert.match(CONTACT_FIXTURE, /<textarea id="message_input"[^>]*name="content"[^>]*maxlength="10000"/);
+	assert.match(CONTACT_FIXTURE, /<button class="[^"]*\bwgg-btn-primary\b[^"]*" type="submit">Senden<\/button>/);
+	assert.match(CONTACT_FIXTURE, /<div id="sec_advice" class="modal fade noprint in" role="dialog">/);
+	assert.match(CONTACT_FIXTURE, /<button id="sec_advice_submit_button"[^>]*>Ich habe die Sicherheitstipps gelesen<\/button>/);
+	// No private data or secrets in the fixture.
+	const contactBody = CONTACT_FIXTURE.replace(/<!--[\s\S]*?-->/g, '');
+	assert.doesNotMatch(contactBody, /csrf|token|cookie|PHPSESSID|@/i);
+
+	// The send batch uses the real Browser MCP grammar: quoted targets, wait for
+	// the contact page, fill (not the selector-taking type form), quoted click.
+	assert.deepEqual(buildSendCommands(LISTING_URL, MESSAGE), [
+		`goto ${LISTING_URL}`,
+		`click ${JSON.stringify(CONTACT_LINK_SELECTOR)}`,
+		'wait 3000',
+		`fill ${JSON.stringify(MESSAGE_FIELD_SELECTOR)} ${JSON.stringify(MESSAGE)}`,
+		`click ${JSON.stringify(SUBMIT_BUTTON_SELECTOR)}`
+	]);
 });
