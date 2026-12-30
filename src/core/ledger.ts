@@ -1,0 +1,583 @@
+// SQLite ledger, append-only audit trail and guarded state transitions for
+// housing requests. Offline only: no browser, no network, no platform calls.
+
+import { createHash, randomUUID } from 'node:crypto';
+import { chmodSync, mkdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { HousingToolsetError } from './errors.ts';
+import {
+	ALLOWED_PLATFORMS,
+	ALLOWED_PURPOSES,
+	REQUEST_STATES,
+	assertTransition,
+	isRequestState,
+	type RequestState
+} from './state-machine.ts';
+
+export type RequestRecord = {
+	id: string;
+	platform: string;
+	listing_url: string;
+	listing_id: string;
+	recipient_name: string;
+	purpose: string;
+	message_text: string;
+	message_sha256: string;
+	state: RequestState;
+	approval_ref: string | null;
+	approver: string | null;
+	approved_at: string | null;
+	created_at: string;
+	updated_at: string;
+	sent_at: string | null;
+	verified_at: string | null;
+	verified_thread_url: string | null;
+	conversation_id: string | null;
+	platform_message_id: string | null;
+	last_error: string | null;
+};
+
+export type AuditEvent = {
+	id: number;
+	request_id: string;
+	previous_state: string | null;
+	new_state: string | null;
+	event: string;
+	actor: string | null;
+	reason: string | null;
+	metadata: string;
+	created_at: string;
+};
+
+export type PrepareInput = {
+	platform: string;
+	listingUrl: string;
+	listingId: string;
+	recipientName: string;
+	purpose: string;
+	messageText: string;
+};
+
+export type PrepareResult = {
+	request: RequestRecord;
+	duplicate: boolean;
+	hashMismatch: boolean;
+};
+
+export type ApproveInput = {
+	approvalRef: string;
+	approver: string;
+	messageSha256: string;
+	listingId?: string;
+};
+
+export type LedgerOptions = {
+	stateDir?: string;
+	dbPath?: string;
+	env?: NodeJS.ProcessEnv;
+	home?: string;
+};
+
+const DB_FILE_NAME = 'ledger.sqlite';
+const MAX_MESSAGE_LENGTH = 20_000;
+const MAX_URL_LENGTH = 2_000;
+const MAX_SHORT_FIELD = 200;
+const MAX_METADATA_STRING = 500;
+const SECRET_KEY_PATTERN = /(cookie|token|password|passwd|secret|csrf|authorization|session)/i;
+
+export function resolveStateDir(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
+	const override = env.HOUSING_TOOLSET_HOME?.trim();
+	return override && override.length > 0 ? override : join(home, '.local', 'share', 'housing-toolset');
+}
+
+export function sha256Hex(text: string): string {
+	return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+// Drop secret-looking keys and truncate long strings before anything reaches
+// the audit metadata column.
+export function sanitizeMetadata(value: unknown, depth = 0): unknown {
+	if (value === null || value === undefined) return value;
+	if (typeof value === 'string') return value.length > MAX_METADATA_STRING ? `${value.slice(0, MAX_METADATA_STRING)}…` : value;
+	if (typeof value === 'number' || typeof value === 'boolean') return value;
+	if (depth >= 5) return '[truncated]';
+	if (Array.isArray(value)) return value.map((entry) => sanitizeMetadata(entry, depth + 1));
+	if (typeof value === 'object') {
+		const out: Record<string, unknown> = {};
+		for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+			if (SECRET_KEY_PATTERN.test(key)) continue;
+			out[key] = sanitizeMetadata(entry, depth + 1);
+		}
+		return out;
+	}
+	return String(value);
+}
+
+function validationError(message: string, details: Record<string, unknown> = {}): HousingToolsetError {
+	return new HousingToolsetError('validation_error', message, details);
+}
+
+function requireText(value: unknown, field: string, maxLength = MAX_SHORT_FIELD): string {
+	if (typeof value !== 'string') throw validationError(`${field} must be a string`, { field });
+	const text = value.trim();
+	if (!text) throw validationError(`${field} must not be empty`, { field });
+	if (text.length > maxLength) throw validationError(`${field} is too long (max ${maxLength})`, { field });
+	// Control characters would break CLI output, logs and audit JSON.
+	if (/[\u0000-\u001f\u007f]/.test(text)) throw validationError(`${field} contains control characters`, { field });
+	return text;
+}
+
+function requireHttpUrl(value: unknown, field: string): string {
+	const text = requireText(value, field, MAX_URL_LENGTH);
+	let url: URL;
+	try {
+		url = new URL(text);
+	} catch {
+		throw validationError(`${field} must be a valid URL`, { field });
+	}
+	if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+		throw validationError(`${field} must use http or https`, { field });
+	}
+	return text;
+}
+
+function requireAllowlisted(value: unknown, field: string, allowlist: readonly string[]): string {
+	if (typeof value !== 'string') throw validationError(`${field} must be a string`, { field });
+	const text = value.trim();
+	if (!allowlist.includes(text)) {
+		throw validationError(`${field} must be one of: ${allowlist.join(', ')}`, { field, allowed: allowlist });
+	}
+	return text;
+}
+
+function validateMessageText(value: unknown): string {
+	if (typeof value !== 'string') throw validationError('messageText must be a string', { field: 'messageText' });
+	if (!value.trim()) throw validationError('messageText must not be empty', { field: 'messageText' });
+	if (value.length > MAX_MESSAGE_LENGTH) {
+		throw validationError(`messageText is too long (max ${MAX_MESSAGE_LENGTH})`, { field: 'messageText' });
+	}
+	if (value.includes('\u0000')) throw validationError('messageText must not contain NUL bytes', { field: 'messageText' });
+	return value;
+}
+
+function validateListingId(value: unknown): string {
+	const text = requireText(value, 'listingId', 100);
+	if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(text)) {
+		throw validationError('listingId may only contain letters, digits, underscore and dash', { field: 'listingId' });
+	}
+	return text;
+}
+
+function validateHash(value: unknown): string {
+	if (typeof value !== 'string') throw validationError('messageSha256 must be a string', { field: 'messageSha256' });
+	const text = value.trim().toLowerCase();
+	if (!/^[0-9a-f]{64}$/.test(text)) {
+		throw validationError('messageSha256 must be a 64-character hex SHA-256 hash', { field: 'messageSha256' });
+	}
+	return text;
+}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS requests (
+	id TEXT PRIMARY KEY,
+	platform TEXT NOT NULL,
+	listing_url TEXT NOT NULL,
+	listing_id TEXT NOT NULL,
+	recipient_name TEXT NOT NULL,
+	purpose TEXT NOT NULL,
+	message_text TEXT NOT NULL,
+	message_sha256 TEXT NOT NULL,
+	state TEXT NOT NULL CHECK (state IN ('prepared','approved','sending','sent','verified','failed','sent_unverified')),
+	approval_ref TEXT UNIQUE,
+	approver TEXT,
+	approved_at TEXT,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	sent_at TEXT,
+	verified_at TEXT,
+	verified_thread_url TEXT,
+	conversation_id TEXT,
+	platform_message_id TEXT,
+	last_error TEXT,
+	UNIQUE (platform, listing_id, purpose)
+);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	request_id TEXT NOT NULL,
+	previous_state TEXT,
+	new_state TEXT,
+	event TEXT NOT NULL,
+	actor TEXT,
+	reason TEXT,
+	metadata TEXT NOT NULL DEFAULT '{}',
+	created_at TEXT NOT NULL,
+	FOREIGN KEY (request_id) REFERENCES requests(id)
+);
+
+CREATE TRIGGER IF NOT EXISTS audit_events_no_update
+BEFORE UPDATE ON audit_events
+BEGIN
+	SELECT RAISE(ABORT, 'audit_events is append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS audit_events_no_delete
+BEFORE DELETE ON audit_events
+BEGIN
+	SELECT RAISE(ABORT, 'audit_events is append-only');
+END;
+`;
+
+export class HousingLedger {
+	readonly stateDir: string;
+	readonly dbPath: string;
+	private readonly db: DatabaseSync;
+
+	constructor(options: LedgerOptions = {}) {
+		this.stateDir = options.stateDir ?? resolveStateDir(options.env, options.home);
+		mkdirSync(this.stateDir, { recursive: true, mode: 0o700 });
+		chmodSync(this.stateDir, 0o700);
+		this.dbPath = options.dbPath ?? join(this.stateDir, DB_FILE_NAME);
+		this.db = new DatabaseSync(this.dbPath);
+		chmodSync(this.dbPath, 0o600);
+		this.db.exec('PRAGMA busy_timeout = 5000');
+		this.db.exec(SCHEMA);
+	}
+
+	close(): void {
+		this.db.close();
+	}
+
+	private now(): string {
+		return new Date().toISOString();
+	}
+
+	private transaction<T>(fn: () => T): T {
+		this.db.exec('BEGIN IMMEDIATE');
+		try {
+			const result = fn();
+			this.db.exec('COMMIT');
+			return result;
+		} catch (error) {
+			try {
+				this.db.exec('ROLLBACK');
+			} catch {
+				// keep the original error
+			}
+			throw error;
+		}
+	}
+
+	private rowById(id: string): RequestRecord | null {
+		const row = this.db.prepare('SELECT * FROM requests WHERE id = ?').get(id) as
+			| (Omit<RequestRecord, never> & Record<string, unknown>)
+			| undefined;
+		return row ? ({ ...row } as RequestRecord) : null;
+	}
+
+	private requireRow(id: unknown): RequestRecord {
+		if (typeof id !== 'string' || !id.trim()) throw validationError('id must not be empty', { field: 'id' });
+		const record = this.rowById(id.trim());
+		if (!record) throw new HousingToolsetError('not_found', `no request with id ${id}`, { id });
+		return record;
+	}
+
+	private appendAudit(entry: {
+		requestId: string;
+		previousState: string | null;
+		newState: string | null;
+		event: string;
+		actor?: string | null;
+		reason?: string | null;
+		metadata?: Record<string, unknown>;
+	}): void {
+		const metadata = JSON.stringify(sanitizeMetadata(entry.metadata ?? {}) ?? {});
+		this.db
+			.prepare(
+				`INSERT INTO audit_events (request_id, previous_state, new_state, event, actor, reason, metadata, created_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+			)
+			.run(
+				entry.requestId,
+				entry.previousState,
+				entry.newState,
+				entry.event,
+				entry.actor ?? null,
+				entry.reason ?? null,
+				metadata,
+				this.now()
+			);
+	}
+
+	private transition(
+		record: RequestRecord,
+		to: RequestState,
+		event: string,
+		options: {
+			actor?: string;
+			reason?: string | null;
+			metadata?: Record<string, unknown>;
+			fields?: Record<string, string | null>;
+		} = {}
+	): RequestRecord {
+		assertTransition(record.state, to);
+		const now = this.now();
+		const assignments = ['state = ?', 'updated_at = ?'];
+		const params: Array<string | null> = [to, now];
+		for (const [column, value] of Object.entries(options.fields ?? {})) {
+			// Column names come only from this file, never from caller input.
+			assignments.push(`${column} = ?`);
+			params.push(value);
+		}
+		params.push(record.id);
+		this.db.prepare(`UPDATE requests SET ${assignments.join(', ')} WHERE id = ?`).run(...params);
+		this.appendAudit({
+			requestId: record.id,
+			previousState: record.state,
+			newState: to,
+			event,
+			actor: options.actor ?? null,
+			reason: options.reason ?? null,
+			metadata: options.metadata
+		});
+		return this.requireRow(record.id);
+	}
+
+	prepare(input: PrepareInput, options: { actor?: string } = {}): PrepareResult {
+		const platform = requireAllowlisted(input.platform, 'platform', ALLOWED_PLATFORMS);
+		const purpose = requireAllowlisted(input.purpose, 'purpose', ALLOWED_PURPOSES);
+		const listingUrl = requireHttpUrl(input.listingUrl, 'listingUrl');
+		const listingId = validateListingId(input.listingId);
+		const recipientName = requireText(input.recipientName, 'recipientName', MAX_SHORT_FIELD);
+		const messageText = validateMessageText(input.messageText);
+		const messageSha256 = sha256Hex(messageText);
+		const actor = options.actor?.trim() || null;
+
+		return this.transaction(() => {
+			const existing = this.db
+				.prepare('SELECT * FROM requests WHERE platform = ? AND listing_id = ? AND purpose = ?')
+				.get(platform, listingId, purpose) as RequestRecord | undefined;
+			if (existing) {
+				const record = { ...existing } as RequestRecord;
+				return { request: record, duplicate: true, hashMismatch: record.message_sha256 !== messageSha256 };
+			}
+			const id = randomUUID();
+			const now = this.now();
+			this.db
+				.prepare(
+					`INSERT INTO requests (id, platform, listing_url, listing_id, recipient_name, purpose, message_text, message_sha256, state, created_at, updated_at)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'prepared', ?, ?)`
+				)
+				.run(id, platform, listingUrl, listingId, recipientName, purpose, messageText, messageSha256, now, now);
+			this.appendAudit({
+				requestId: id,
+				previousState: null,
+				newState: 'prepared',
+				event: 'prepared',
+				actor,
+				metadata: { platform, purpose, listingId, recipientName, messageSha256 }
+			});
+			return { request: this.requireRow(id), duplicate: false, hashMismatch: false };
+		});
+	}
+
+	approve(id: string, input: ApproveInput, options: { actor?: string } = {}): RequestRecord {
+		const approvalRef = requireText(input.approvalRef, 'approvalRef', 200);
+		const approver = requireText(input.approver, 'approver', MAX_SHORT_FIELD);
+		const messageSha256 = validateHash(input.messageSha256);
+		const listingIdCheck = input.listingId === undefined ? undefined : validateListingId(input.listingId);
+		const actor = options.actor?.trim() || approver;
+
+		return this.transaction(() => {
+			const record = this.requireRow(id);
+			// invalid state first: a terminal or already approved draft cannot be re-approved
+			assertTransition(record.state, 'approved');
+			if (record.message_sha256 !== messageSha256) {
+				throw new HousingToolsetError('approval_mismatch', 'approval hash does not match the prepared draft', {
+					expected: record.message_sha256,
+					received: messageSha256
+				});
+			}
+			if (listingIdCheck !== undefined && listingIdCheck !== record.listing_id) {
+				throw new HousingToolsetError('approval_mismatch', 'approval listing id does not match the prepared draft', {
+					listingId: record.listing_id,
+					received: listingIdCheck
+				});
+			}
+			const reused = this.db.prepare('SELECT id FROM requests WHERE approval_ref = ?').get(approvalRef) as
+				| { id: string }
+				| undefined;
+			if (reused && reused.id !== record.id) {
+				throw new HousingToolsetError('approval_ref_reused', 'approval reference is already bound to another draft', {
+					approvalRef,
+					boundTo: reused.id
+				});
+			}
+			const now = this.now();
+			this.db
+				.prepare('UPDATE requests SET state = ?, approval_ref = ?, approver = ?, approved_at = ?, updated_at = ? WHERE id = ?')
+				.run('approved', approvalRef, approver, now, now, record.id);
+			this.appendAudit({
+				requestId: record.id,
+				previousState: record.state,
+				newState: 'approved',
+				event: 'approved',
+				actor,
+				metadata: { approvalRef, approver, messageSha256, listingId: record.listing_id }
+			});
+			return this.requireRow(record.id);
+		});
+	}
+
+	beginSend(id: string, options: { approvalRef?: string; actor?: string } = {}): RequestRecord {
+		return this.transaction(() => {
+			const record = this.requireRow(id);
+			assertTransition(record.state, 'sending');
+			if (!record.approval_ref || !record.approver || !record.approved_at) {
+				throw new HousingToolsetError('approval_mismatch', 'approved request has no complete approval binding', {
+					id: record.id
+				});
+			}
+			if (options.approvalRef !== undefined && options.approvalRef.trim() !== record.approval_ref) {
+				throw new HousingToolsetError('approval_mismatch', 'approval reference does not match the bound approval', {
+					id: record.id
+				});
+			}
+			return this.transition(record, 'sending', 'send_started', {
+				actor: options.actor,
+				metadata: { approvalRef: record.approval_ref, approver: record.approver }
+			});
+		});
+	}
+
+	markSent(
+		id: string,
+		input: { sentAt?: string; conversationId?: string; platformMessageId?: string; actor?: string } = {}
+	): RequestRecord {
+		const sentAt = input.sentAt ? requireText(input.sentAt, 'sentAt', 60) : this.now();
+		const conversationId = input.conversationId?.trim() || null;
+		const platformMessageId = input.platformMessageId?.trim() || null;
+		return this.transaction(() => {
+			const record = this.requireRow(id);
+			return this.transition(record, 'sent', 'sent', {
+				actor: input.actor,
+				fields: { sent_at: sentAt, conversation_id: conversationId, platform_message_id: platformMessageId },
+				metadata: { sentAt, conversationId, platformMessageId }
+			});
+		});
+	}
+
+	markSentUnverified(id: string, input: { reason: string; actor?: string }): RequestRecord {
+		const reason = requireText(input.reason, 'reason', 1_000);
+		return this.transaction(() => {
+			const record = this.requireRow(id);
+			return this.transition(record, 'sent_unverified', 'sent_unverified', {
+				actor: input.actor,
+				reason,
+				fields: { last_error: reason },
+				metadata: { reason }
+			});
+		});
+	}
+
+	markVerified(
+		id: string,
+		input: { threadUrl: string; conversationId?: string; platformMessageId?: string; actor?: string }
+	): RequestRecord {
+		const threadUrl = requireHttpUrl(input.threadUrl, 'threadUrl');
+		const conversationId = input.conversationId?.trim() || null;
+		const platformMessageId = input.platformMessageId?.trim() || null;
+		return this.transaction(() => {
+			const record = this.requireRow(id);
+			return this.transition(record, 'verified', 'verified', {
+				actor: input.actor,
+				fields: {
+					verified_at: this.now(),
+					verified_thread_url: threadUrl,
+					conversation_id: conversationId ?? record.conversation_id,
+					platform_message_id: platformMessageId ?? record.platform_message_id
+				},
+				metadata: { threadUrl, conversationId, platformMessageId }
+			});
+		});
+	}
+
+	markFailed(id: string, input: { reason: string; actor?: string }): RequestRecord {
+		const reason = requireText(input.reason, 'reason', 1_000);
+		return this.transaction(() => {
+			const record = this.requireRow(id);
+			return this.transition(record, 'failed', 'failed', {
+				actor: input.actor,
+				reason,
+				fields: { last_error: reason },
+				metadata: { reason }
+			});
+		});
+	}
+
+	// A human check (for example a captcha page) pauses work without changing
+	// the request state. The worker reports the blocked URL and page title.
+	recordHumanCheck(
+		id: string,
+		input: { blockedUrl: string; pageTitle: string; reason?: string; actor?: string; metadata?: Record<string, unknown> }
+	): AuditEvent {
+		const blockedUrl = requireHttpUrl(input.blockedUrl, 'blockedUrl');
+		const pageTitle = requireText(input.pageTitle, 'pageTitle', 300);
+		const reason = input.reason?.trim() || null;
+		return this.transaction(() => {
+			const record = this.requireRow(id);
+			this.appendAudit({
+				requestId: record.id,
+				previousState: record.state,
+				newState: record.state,
+				event: 'human_check',
+				actor: input.actor ?? null,
+				reason,
+				metadata: { blockedUrl, pageTitle, ...(input.metadata ?? {}) }
+			});
+			const row = this.db
+				.prepare("SELECT * FROM audit_events WHERE request_id = ? AND event = 'human_check' ORDER BY id DESC LIMIT 1")
+				.get(record.id) as AuditEvent;
+			return { ...row };
+		});
+	}
+
+	get(id: string): RequestRecord | null {
+		if (typeof id !== 'string' || !id.trim()) throw validationError('id must not be empty', { field: 'id' });
+		return this.rowById(id.trim());
+	}
+
+	list(filter: { state?: string } = {}): RequestRecord[] {
+		if (filter.state !== undefined) {
+			if (!isRequestState(filter.state)) {
+				throw validationError(`unknown state filter: ${filter.state}`, { field: 'state' });
+			}
+			const rows = this.db.prepare('SELECT * FROM requests WHERE state = ? ORDER BY created_at, id').all(filter.state) as RequestRecord[];
+			return rows.map((row) => ({ ...row }));
+		}
+		const rows = this.db.prepare('SELECT * FROM requests ORDER BY created_at, id').all() as RequestRecord[];
+		return rows.map((row) => ({ ...row }));
+	}
+
+	auditEvents(requestId: string): AuditEvent[] {
+		const record = this.requireRow(requestId);
+		const rows = this.db.prepare('SELECT * FROM audit_events WHERE request_id = ? ORDER BY id').all(record.id) as AuditEvent[];
+		return rows.map((row) => ({ ...row }));
+	}
+
+	status(): { stateDir: string; dbPath: string; total: number; byState: Record<RequestState, number> } {
+		const byState = Object.fromEntries(REQUEST_STATES.map((state) => [state, 0])) as Record<RequestState, number>;
+		const rows = this.db.prepare('SELECT state, COUNT(*) AS count FROM requests GROUP BY state').all() as Array<{
+			state: RequestState;
+			count: number;
+		}>;
+		let total = 0;
+		for (const row of rows) {
+			byState[row.state] = Number(row.count);
+			total += Number(row.count);
+		}
+		return { stateDir: this.stateDir, dbPath: this.dbPath, total, byState };
+	}
+}
