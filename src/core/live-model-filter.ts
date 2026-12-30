@@ -1,6 +1,7 @@
 // Live model-filter step: evaluate the new Karlsruhe candidates with the
 // dynamically selected Freebuff models. Each model gets a private work
-// directory with input.json + task.md, reads the listing, and writes
+// directory containing AGENTS.md (the task, criteria and output schema); the
+// housing offer text is sent directly as the prompt. Each model writes
 // output.json. A candidate passes only when both selected models pass it
 // without flags; otherwise it is flagged for manual/agent review.
 
@@ -51,14 +52,33 @@ export interface MergedFilterDecision {
 	models: string[];
 }
 
-export const FILTER_TASK_MARKDOWN = `You are a read-only housing-listing checker. Do not edit any existing file and do not contact anyone.
+/** File name read from the session work directory by the filter model. */
+export const FILTER_AGENTS_FILE = 'AGENTS.md';
 
-Read input.json in the current working directory. It contains housing listing candidates from Karlsruhe. For each candidate, check the listing text and card data against these rules:
+function singleLine(value: string | null | undefined): string {
+	return String(value ?? '').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * The filter-model task lives in AGENTS.md in the session work directory.
+ * Criteria come from the configured Karlsruhe search so task and config stay
+ * in sync. The offer text itself is sent as the prompt.
+ */
+export function buildFilterAgentsMarkdown(criteria: HousingSearchCriteria): string {
+	const coldCap = criteria.maxBruttokaltEur.toFixed(2);
+	const excluded = criteria.excludedTerms?.length
+		? `\nConfigured card prefilter terms (already applied to card data, still check the full text): ${criteria.excludedTerms.join(', ')}.`
+		: '';
+	return `# Housing offer filter task
+
+You are a read-only housing-listing checker. Do not edit AGENTS.md or any existing file; the only file you create is output.json. Do not contact anyone.
+
+The housing offer text to analyze is in the user prompt. It contains one or more Karlsruhe housing candidates; each candidate includes listingId, platform, url, card title, card rent, card size, card city, listing title, listing availability/size and the full listing description. For each candidate, check the listing text and card data against these rules:
 - City must be Stadtkreis Karlsruhe (city of Karlsruhe). Surrounding towns such as Pfinztal, Ettlingen, Rheinstetten, Stutensee are not allowed.
-- Room/flat size must be at most 45 m², or flag unknown.
-- Rent: bruttokalt (cold rent + cold operating costs excluding heating) must be at most 558.90 EUR; warm rent should be at most about 611 EUR. Flag unknown or ambiguous rent splits for agent review.
+- Room/flat size must be at most ${criteria.maxSizeSqm} m², or flag unknown.
+- Rent: bruttokalt (cold rent + cold operating costs excluding heating) must be at most ${coldCap} EUR; warm rent should be at most about 611 EUR. Flag unknown or ambiguous rent splits for agent review.
 - Reject or flag student-only, age-restricted, gender-restricted, employment-only offers, minimum contract terms, fixed end dates, "Wohnen auf Zeit", "Zwischenmiete", and subleases/precarious offers.
-- Look for hidden costs, deposit issues, and any restriction that excludes Michael (single person receiving Grundsicherung).
+- Look for hidden costs, deposit issues, and any restriction that excludes Michael (single person receiving Grundsicherung).${excluded}
 
 Write valid JSON ONLY to output.json in the current working directory with this exact shape:
 {
@@ -80,20 +100,33 @@ Write valid JSON ONLY to output.json in the current working directory with this 
     }
   ]
 }
-Set passed=false and flagged=true whenever a rule fails, information is ambiguous, or the offer is restricted. Every candidate from input.json must appear once. After writing output.json, reply with a one-line confirmation.`;
+Set passed=false and flagged=true whenever a rule fails, information is ambiguous, or the offer is restricted. Every candidate listingId from the prompt must appear once. After writing output.json, reply with a one-line confirmation.`;
+}
 
-export function buildHousingFilterInput(candidates: FilterCandidate[], criteria: HousingSearchCriteria): object {
-	return {
-		criteria: {
-			allowedCity: 'Stadtkreis Karlsruhe',
-			maxSizeSqm: criteria.maxSizeSqm,
-			maxBruttokaltEur: criteria.maxBruttokaltEur,
-			maxWarmEur: 611,
-			excludedTerms: criteria.excludedTerms ?? [],
-			noMinimumTerm: true,
-		},
-		candidates,
-	};
+/**
+ * Build the prompt containing the actual housing offer text to analyze. The
+ * prompt is flattened to a single line because the TUI input is submitted via
+ * tmux; descriptions keep all their words, only line breaks collapse.
+ */
+export function buildHousingFilterPrompt(candidates: FilterCandidate[]): string {
+	const blocks = candidates.map((candidate, index) => {
+		const fields = [
+			`Candidate ${index + 1}`,
+			`listingId: ${candidate.listingId}`,
+			`platform: ${candidate.platform}`,
+			`url: ${candidate.url}`,
+			`cardTitle: ${singleLine(candidate.title) || 'unknown'}`,
+			`cardRentEur: ${candidate.cardRentEur ?? 'unknown'}`,
+			`cardSizeSqm: ${candidate.cardSizeSqm ?? 'unknown'}`,
+			`cardCity: ${candidate.cardCity ?? 'unknown'}`,
+			`listingTitle: ${singleLine(candidate.listingTitle) || 'unknown'}`,
+			`listingSizeSqm: ${candidate.listingSizeSqm ?? 'unknown'}`,
+			`listingAvailableFrom: ${candidate.listingAvailableFrom ?? 'unknown'}`,
+			`listingDescription: ${singleLine(candidate.listingDescription) || '(none)'}`,
+		];
+		return fields.join('; ');
+	});
+	return `Analyze this housing offer text according to ${FILTER_AGENTS_FILE} in the current working directory. Write output.json and then confirm. ${blocks.join(' || ')}`;
 }
 
 function parseDecision(raw: unknown, expectedId: string): ModelFilterDecision {
@@ -240,9 +273,8 @@ export async function runLiveModelFilterBatch(
 	options: RunLiveFilterOptions,
 ): Promise<ModelFilterRunResult[]> {
 	const expectedIds = options.candidates.map((candidate) => candidate.listingId);
-	const input = buildHousingFilterInput(options.candidates, options.criteria);
-	const prompt = options.prompt
-		?? 'Read task.md in the current working directory and follow it exactly. Write output.json and then confirm.';
+	const agents = buildFilterAgentsMarkdown(options.criteria);
+	const prompt = options.prompt ?? buildHousingFilterPrompt(options.candidates);
 	const results: ModelFilterRunResult[] = [];
 	for (const model of options.models) {
 		let session: FreebuffLiveSession | null = null;
@@ -253,8 +285,7 @@ export async function runLiveModelFilterBatch(
 				baseDir: options.baseDir,
 				binaryPath: options.binaryPath,
 				initialFiles: {
-					'task.md': FILTER_TASK_MARKDOWN,
-					'input.json': JSON.stringify(input, null, 2),
+					[FILTER_AGENTS_FILE]: agents,
 				},
 				keepWorkDir: false,
 			});
@@ -298,6 +329,7 @@ export async function runLiveModelFilterBatch(
 				policyBlocked: Boolean(policyMessage),
 				decisions: [],
 			});
+			if (policyMessage) break;
 		} finally {
 			if (session) {
 				try { await session.close(); } catch {}
