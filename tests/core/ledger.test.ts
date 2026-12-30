@@ -125,10 +125,13 @@ test('every transition outside the allowlist is rejected', () => {
 			}
 		}
 	}
-	for (const terminal of ['verified', 'failed', 'sent_unverified'] as const) {
+	for (const terminal of ['verified', 'sent_unverified'] as const) {
 		assert.equal(isTerminalState(terminal), true);
 		assert.deepEqual(ALLOWED_TRANSITIONS[terminal], []);
 	}
+	// failed can only return to approved through correctRecipient.
+	assert.equal(isTerminalState('failed'), false);
+	assert.deepEqual(ALLOWED_TRANSITIONS.failed, ['approved']);
 	assert.equal(isTerminalState('prepared'), false);
 });
 
@@ -153,6 +156,10 @@ test('terminal states are immutable through the ledger API', () => {
 		assert.equal(failedRow.last_error, 'listing removed');
 		expectCode(() => ledger.approve(failed.id, APPROVAL), 'invalid_transition');
 		expectCode(() => ledger.markFailed(failed.id, { reason: 'again' }), 'invalid_transition');
+		expectCode(() => ledger.beginSend(failed.id), 'invalid_transition');
+		expectCode(() => ledger.markVerified(failed.id, { threadUrl: 'https://example.org/t' }), 'invalid_transition');
+		// A failed draft without an approval binding cannot be corrected.
+		expectCode(() => ledger.correctRecipient(failed.id, { recipientName: 'M.K' }), 'approval_mismatch');
 		assert.equal(ledger.get(failed.id)?.state, 'failed');
 
 		// sent_unverified cannot move anywhere
@@ -219,6 +226,83 @@ test('releaseLoginRequired returns a sending draft to approved and keeps its app
 		);
 		// The same approved draft can start a new send attempt after login.
 		assert.equal(ledger.beginSend(id).state, 'sending');
+	});
+});
+
+test('correctRecipient corrects an approved draft and returns an unsent failed draft to approved', () => {
+	withLedger((ledger) => {
+		// Approved draft: recipient changes, state stays approved, message and binding stay.
+		const id = preparedApproved(ledger);
+		const corrected = ledger.correctRecipient(id, {
+			recipientName: 'M.K',
+			reason: 'platform account name differs from the name in the ad text',
+			actor: 'freebuff-26'
+		});
+		assert.equal(corrected.state, 'approved');
+		assert.equal(corrected.recipient_name, 'M.K');
+		assert.equal(corrected.message_text, MESSAGE);
+		assert.equal(corrected.message_sha256, MESSAGE_HASH);
+		assert.equal(corrected.approval_ref, APPROVAL.approvalRef);
+		assert.equal(corrected.approver, APPROVAL.approver);
+		let audit = ledger.auditEvents(id);
+		assert.deepEqual(
+			audit.map((event) => [event.event, event.previous_state, event.new_state]),
+			[
+				['prepared', null, 'prepared'],
+				['approved', 'prepared', 'approved'],
+				['recipient_corrected', 'approved', 'approved']
+			]
+		);
+		const metadata = JSON.parse(audit.at(-1)!.metadata) as Record<string, unknown>;
+		assert.equal(metadata.previousRecipient, 'S.B');
+		assert.equal(metadata.recipientName, 'M.K');
+		assert.equal(metadata.messageSha256, MESSAGE_HASH);
+		assert.equal(audit.at(-1)!.actor, 'freebuff-26');
+
+		// Failed after a pre-send refusal: returns to approved and clears last_error.
+		const other = ledger.prepare({ ...DRAFT, listingId: '555' }).request.id;
+		ledger.approve(other, { ...APPROVAL, approvalRef: 'msg-55' });
+		ledger.markFailed(other, { reason: 'poster_mismatch: poster on the listing page differs from the draft recipient' });
+		const restored = ledger.correctRecipient(other, { recipientName: 'Frank Gutknecht', actor: 'freebuff-26' });
+		assert.equal(restored.state, 'approved');
+		assert.equal(restored.recipient_name, 'Frank Gutknecht');
+		assert.equal(restored.last_error, null);
+		assert.equal(restored.message_sha256, MESSAGE_HASH);
+		audit = ledger.auditEvents(other);
+		assert.deepEqual(
+			audit.slice(-2).map((event) => [event.event, event.previous_state, event.new_state]),
+			[
+				['failed', 'approved', 'failed'],
+				['recipient_corrected', 'failed', 'approved']
+			]
+		);
+		// The same approved draft can start a new send attempt.
+		assert.equal(ledger.beginSend(other).state, 'sending');
+	});
+});
+
+test('correctRecipient rejects prepared, sending, sent and post-send states and invalid names', () => {
+	withLedger((ledger) => {
+		const id = ledger.prepare(DRAFT).request.id;
+		expectCode(() => ledger.correctRecipient(id, { recipientName: 'M.K' }), 'invalid_transition');
+		ledger.approve(id, APPROVAL);
+		expectCode(() => ledger.correctRecipient(id, { recipientName: '   ' }), 'validation_error');
+		// releaseLoginRequired only accepts a sending draft.
+		expectCode(() => ledger.releaseLoginRequired(id, { reason: 'wrong state' }), 'invalid_transition');
+		ledger.beginSend(id);
+		expectCode(() => ledger.correctRecipient(id, { recipientName: 'M.K' }), 'invalid_transition');
+		ledger.markSent(id);
+		expectCode(() => ledger.correctRecipient(id, { recipientName: 'M.K' }), 'invalid_transition');
+		ledger.markVerified(id, { threadUrl: 'https://example.org/thread/1' });
+		expectCode(() => ledger.correctRecipient(id, { recipientName: 'M.K' }), 'invalid_transition');
+		assert.equal(ledger.get(id)?.recipient_name, 'S.B');
+
+		const unverified = ledger.prepare({ ...DRAFT, listingId: '666' }).request.id;
+		ledger.approve(unverified, { ...APPROVAL, approvalRef: 'msg-56' });
+		ledger.beginSend(unverified);
+		ledger.markSentUnverified(unverified, { reason: 'not found in thread' });
+		expectCode(() => ledger.correctRecipient(unverified, { recipientName: 'M.K' }), 'invalid_transition');
+		assert.equal(ledger.get(unverified)?.state, 'sent_unverified');
 	});
 });
 

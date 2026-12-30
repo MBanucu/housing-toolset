@@ -3,7 +3,13 @@
 //   prepared -> approved -> sending -> sent -> verified
 //                    \       \  \-> sent_unverified (terminal, never retried)
 //                     \       \-> approved (login_required before any click; retry after login)
-//                      \-> failed (terminal, nothing reached the platform)
+//                      \-> failed (nothing reached the platform)
+//                           \-> approved (correctRecipient on an unsent draft only)
+//
+// Pre-send checks (listing gone, poster mismatch, ...) do not move an approved
+// draft to failed. They record a `pre_send_check_failed` audit row and leave
+// the draft approved. `failed` is kept for failures before any click and can
+// only return to approved through correctRecipient for an unsent draft.
 //
 // Every transition is checked here; the ledger only calls assertTransition.
 
@@ -21,7 +27,10 @@ export const REQUEST_STATES = [
 
 export type RequestState = (typeof REQUEST_STATES)[number];
 
-export const TERMINAL_STATES: readonly RequestState[] = ['verified', 'failed', 'sent_unverified'];
+// `failed` is not a terminal state: an unsent failed draft with an approval
+// binding can be corrected (recipient) and returned to `approved` by
+// correctRecipient. No other action moves a failed draft anywhere.
+export const TERMINAL_STATES: readonly RequestState[] = ['verified', 'sent_unverified'];
 
 export const ALLOWED_TRANSITIONS: Readonly<Record<RequestState, readonly RequestState[]>> = {
 	prepared: ['approved', 'failed'],
@@ -29,7 +38,7 @@ export const ALLOWED_TRANSITIONS: Readonly<Record<RequestState, readonly Request
 	sending: ['sent', 'sent_unverified', 'failed', 'approved'],
 	sent: ['verified'],
 	verified: [],
-	failed: [],
+	failed: ['approved'],
 	sent_unverified: []
 };
 

@@ -45,6 +45,7 @@ After Michael has explicitly approved that exact draft (see `docs/workflow.md`):
 
 ```sh
 node src/cli.ts approve <id> --approval-ref "room-message-<id>" --approver Michael   --message-sha256 <sha256 from prepare/show> --listing-id 3607062728 --actor hermes --json
+node src/cli.ts correct-recipient <id> --recipient "<account name>" --actor hermes --json   # unsent draft only; message text, hash and approval stay
 node src/cli.ts send <id> --json
 node src/cli.ts send-live <id> --agent <name> --approval-ref "<ref>" --json   # explicit live send, needs HOUSING_TOOLSET_LIVE_SEND=1
 node src/cli.ts verify <id> --json
@@ -107,7 +108,7 @@ What the adapter does, in order:
 
 1. Loads the request and checks that it is `approved` with a complete approval binding, a matching `--approval-ref` when given, and a stored message text whose SHA-256 equals the approved hash. Anything else refuses before any browser command.
 2. Checks that the listing URL is an allowlisted Kleinanzeigen listing URL and that its ad id equals the draft listing id.
-3. Re-reads the listing page (saved HTML through the page port in tests) and stops with `pre_send_check_failed` (state `failed`, audit event) when the listing is gone, shows another ad id, is outside the city of Karlsruhe, has another poster name, has no title or has no contact form.
+3. Re-reads the listing page (saved HTML through the page port in tests) and stops with `pre_send_check_failed` when the listing is gone, shows another ad id, is outside the city of Karlsruhe, has another poster name, has no title or has no contact form. Nothing is clicked or sent; the draft stays `approved` and gets a `pre_send_check_failed` audit row. After a `poster_mismatch`, `correct-recipient <id> --recipient <platform account name>` corrects the recipient (message text, hash and approval stay unchanged), adds a `recipient_corrected` audit row and lets the same draft be sent again; it also returns an unsent `failed` draft with an approval binding to `approved`.
 4. Checks the login state on the re-read page. A logged-out page or login gate stops with `login_required`, records an audit event and leaves the request `approved` (no browser command).
 5. Opens the listing in the worker's one agent tab and reads the visible text. A login wall stops with `login_required`; a bot check page stops with `human_check_required`.
 6. Takes the approval lock (`approved -> sending`) through the ledger. A duplicate or concurrent `send` fails here with `invalid_transition` before the form is touched.
@@ -122,6 +123,7 @@ CLI and MCP:
 ```
 node src/cli.ts send <id> [--json]
 node src/cli.ts send-live <id> --agent <name> [--approval-ref <ref>] [--actor <name>] [--json]
+node src/cli.ts correct-recipient <id> --recipient <name> [--reason <text>] [--actor <name>] [--json]
 ```
 
 Both the CLI `send` command and the MCP `send` tool validate the request state first, then refuse with `send_adapter_unavailable` (exit code 5 in the CLI) and change nothing. The separate explicit `send-live` CLI command refuses with `live_send_disabled` (exit code 5) unless `HOUSING_TOOLSET_LIVE_SEND=1` is set; with the flag it runs the guarded adapter only for an `approved` draft whose approval reference, listing and hash match, in one worker batch in the named agent tab group. Adapter exit codes: `4` pre-send check or login required or approval conflict, `6` human check required or `sent_unverified`.
@@ -151,7 +153,7 @@ What the adapter does, in order:
 
 1. Loads the request and checks that it is `approved` with a complete approval binding, a matching `--approval-ref` when given, and a stored message text whose SHA-256 equals the approved hash. Anything else refuses before any browser command.
 2. Checks that the listing URL is an allowlisted WG-Gesucht listing URL and that its id equals the draft listing id.
-3. Re-reads the listing page (saved HTML through the page port in tests) and stops with `pre_send_check_failed` (state `failed`, audit event) when the listing is gone, shows another listing id, is outside the city of Karlsruhe, has another poster name, has no title or has no contact link. A human-check page here stops with `human_check_required`, records a `human_check` audit row and leaves the request `approved` (no browser command).
+3. Re-reads the listing page (saved HTML through the page port in tests) and stops with `pre_send_check_failed` (draft stays `approved`, `pre_send_check_failed` audit row) when the listing is gone, shows another listing id, is outside the city of Karlsruhe, has another poster name, has no title or has no contact link. `correct-recipient` can correct the recipient of the unsent approved draft without changing the message text, hash or approval. A human-check page here stops with `human_check_required`, records a `human_check` audit row and leaves the request `approved` (no browser command).
 4. Checks the login state on the re-read page. A logged-out page or a contact link with `auth_required` stops with `login_required`, records an audit event and leaves the request `approved` (no browser command).
 5. Opens the listing in the worker's one agent tab and reads the visible text. A login wall stops with `login_required`; a human-check page stops with `human_check_required`. No check is solved, bypassed or retried, and the worker keeps the single tab open for Michael.
 6. Takes the approval lock (`approved -> sending`) through the ledger. A duplicate or concurrent `send` fails here with `invalid_transition` before the form is touched.
@@ -187,7 +189,7 @@ Tests: `tests/wg-gesucht/send.test.ts` calls `runGuardedSend` with injected fake
 
 ## Request states
 
-`prepared -> approved -> sending -> sent -> verified`, with terminal states `failed` and `sent_unverified`.
+`prepared -> approved -> sending -> sent -> verified`, with terminal states `verified` and `sent_unverified`. `failed` is only reachable before a send click and returns to `approved` only through `correct-recipient` on an unsent draft.
 
 - `prepared`: draft stored with exact message text and SHA-256; not approved.
 - `approved`: Michael's approval bound to the draft id, listing id, message hash, approver and timestamp.
@@ -195,7 +197,7 @@ Tests: `tests/wg-gesucht/send.test.ts` calls `runGuardedSend` with injected fake
 - `sent`: the send may have reached the platform; thread verification is pending.
 - `verified`: found in the platform's own thread; thread URL/message id recorded. Terminal.
 - `sent_unverified`: the send may have happened but the thread was not found. Terminal; never retry automatically.
-- `failed`: terminal failure when nothing could have reached the platform.
+- `failed`: failure before anything could have reached the platform. An unsent `failed` draft with an approval binding returns to `approved` through `correct-recipient`; no other action sends it.
 
 Every transition goes through `src/core/state-machine.ts`; invalid transitions are rejected. Audit events are append-only (SQLite triggers reject `UPDATE`/`DELETE`) and secret-looking metadata keys are dropped. See [docs/architecture.md](docs/architecture.md) for the full component and handoff description.
 

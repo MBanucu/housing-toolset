@@ -483,11 +483,79 @@ export class HousingLedger {
 		const reason = requireText(input.reason, 'reason', 1_000);
 		return this.transaction(() => {
 			const record = this.requireRow(id);
+			if (record.state !== 'sending') {
+				throw new HousingToolsetError('invalid_transition', `releaseLoginRequired requires state sending (current ${record.state})`, {
+					from: record.state,
+					to: 'approved'
+				});
+			}
 			return this.transition(record, 'approved', 'login_required', {
 				actor: input.actor,
 				reason,
 				metadata: { reason }
 			});
+		});
+	}
+
+	// Correct the recipient of an unsent, approved draft (for example after a
+	// pre-send poster_mismatch showed the platform account name). The message
+	// text, its hash and the approval binding stay unchanged. An approved draft
+	// gets an audit row and keeps its state; a failed draft with an approval
+	// binding returns to approved with the same audit row and can be sent again.
+	correctRecipient(
+		id: string,
+		input: { recipientName: string; reason?: string; actor?: string }
+	): RequestRecord {
+		const recipientName = requireText(input.recipientName, 'recipientName', MAX_SHORT_FIELD);
+		const reason = input.reason === undefined ? null : requireText(input.reason, 'reason', 1_000);
+		return this.transaction(() => {
+			const record = this.requireRow(id);
+			if (record.sent_at !== null) {
+				throw new HousingToolsetError('invalid_transition', 'recipient cannot be corrected after the send started', {
+					from: record.state,
+					sentAt: record.sent_at
+				});
+			}
+			if (record.state !== 'approved' && record.state !== 'failed') {
+				throw new HousingToolsetError('invalid_transition', `correctRecipient requires state approved or failed (current ${record.state})`, {
+					from: record.state,
+					to: 'approved'
+				});
+			}
+			if (!record.approval_ref || !record.approver || !record.approved_at) {
+				throw new HousingToolsetError('approval_mismatch', 'only an approved draft with a complete approval binding can be corrected', {
+					id: record.id,
+					state: record.state
+				});
+			}
+			const metadata = {
+				previousRecipient: record.recipient_name,
+				recipientName,
+				messageSha256: record.message_sha256,
+				approvalRef: record.approval_ref
+			};
+			if (record.state === 'failed') {
+				return this.transition(record, 'approved', 'recipient_corrected', {
+					actor: input.actor,
+					reason,
+					fields: { recipient_name: recipientName, last_error: null },
+					metadata
+				});
+			}
+			const now = this.now();
+			this.db
+				.prepare('UPDATE requests SET recipient_name = ?, updated_at = ? WHERE id = ?')
+				.run(recipientName, now, record.id);
+			this.appendAudit({
+				requestId: record.id,
+				previousState: record.state,
+				newState: record.state,
+				event: 'recipient_corrected',
+				actor: input.actor ?? null,
+				reason,
+				metadata
+			});
+			return this.requireRow(record.id);
 		});
 	}
 
@@ -526,6 +594,9 @@ export class HousingLedger {
 		});
 	}
 
+	// Terminal failure before anything reached the platform. Pre-send checks do
+	// not call this; they record a `pre_send_check_failed` event and keep the
+	// draft approved.
 	markFailed(id: string, input: { reason: string; actor?: string }): RequestRecord {
 		const reason = requireText(input.reason, 'reason', 1_000);
 		return this.transaction(() => {

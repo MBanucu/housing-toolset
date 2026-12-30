@@ -91,6 +91,9 @@ function usage(): string {
 		'          --purpose <purpose> (--message <text> | --message-file <path>) [--actor <name>]',
 		'  approve <id> --approval-ref <ref> --approver <name> --message-sha256 <hash>',
 		'          [--listing-id <id>] [--actor <name>]',
+		'  correct-recipient <id> --recipient <name> [--reason <text>] [--actor <name>]',
+		'          correct the recipient of an unsent approved draft (also failed -> approved);',
+		'          message text, hash and approval stay unchanged',
 		'  send <id>                      placeholder; validates the request and exits non-zero',
 		'  send-live <id> --agent <name>  explicit live send: one guarded worker batch in one tab;',
 		'          [--approval-ref <ref>] [--actor <name>]',
@@ -260,6 +263,23 @@ async function run(argv: string[]): Promise<number> {
 				if (wantsJson) printJson({ ok: true, request: record });
 				else {
 					process.stdout.write(`approved ${record.id} (approval ref ${record.approval_ref})\n`);
+					printRequest(record);
+				}
+				return EXIT_CODES.ok;
+			}
+			case 'correct-recipient': {
+				const parsed = parse(['recipient', 'reason', 'actor']);
+				if (parsed.positionals.length !== 1) {
+					throw new HousingToolsetError('validation_error', 'correct-recipient needs exactly one request id');
+				}
+				const record = open().correctRecipient(parsed.positionals[0], {
+					recipientName: requireFlag(parsed.flags, 'recipient'),
+					reason: stringFlag(parsed.flags, 'reason'),
+					actor: stringFlag(parsed.flags, 'actor')
+				});
+				if (wantsJson) printJson({ ok: true, request: record });
+				else {
+					process.stdout.write(`recipient corrected ${record.id} (${record.recipient_name})\n`);
 					printRequest(record);
 				}
 				return EXIT_CODES.ok;
