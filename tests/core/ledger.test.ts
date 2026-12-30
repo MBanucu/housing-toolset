@@ -14,6 +14,11 @@ import {
 	isPinnedLegacyPreClickRecovery
 } from '../../src/core/pre-send-recovery.ts';
 import {
+	buildSendCommands,
+	classifySendBatchFailure,
+	CONTACT_LINK_SELECTOR
+} from '../../src/platforms/wg-gesucht/send.ts';
+import {
 	ALLOWED_TRANSITIONS,
 	REQUEST_STATES,
 	assertTransition,
@@ -564,7 +569,7 @@ function seedUnverifiedForRecovery(ledger: HousingLedger, options: RecoverySeed 
 		: options.failureMeta ?? {
 				stage: 'send_batch',
 				code: 'tool_error',
-				failedCommandIndex: 2,
+				failedCommandIndex: 3,
 				failedCommandKind: 'click',
 				failureStage: 'contact_click_not_executed',
 				preSendProof: true,
@@ -738,6 +743,40 @@ test('pinned legacy fallback recovers only the single Weststadt record with its 
 		assert.equal(metadata.proof.matchedElements, 3);
 		assert.match(metadata.workerError, /matched 3 elements/);
 		assert.equal(metadata.workerLogEvidence.tabId, '1233002878');
+	});
+});
+
+test('recoverPreSendFailure accepts metadata generated from the current buildSendCommands and classifySendBatchFailure', () => {
+	withLedger((ledger) => {
+		const commands = buildSendCommands(WG_DRAFT.listingUrl, MESSAGE, WG_DRAFT.recipientName, '12 m2 – Helles WG-Zimmer in der Weststadt');
+		const clickCommand = commands[3];
+		const workerError = `✗ step 3: ${clickCommand} — ${CONTACT_LINK_SELECTOR} matched 3 elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)\nPage: ${WG_DRAFT.listingUrl} — "12 m2 – Helles WG-Zimmer in der Weststadt"`;
+		const failure = classifySendBatchFailure({ ok: false, code: 'tool_error', message: workerError }, commands, MESSAGE);
+		assert.equal(failure.preSendProof, true);
+		assert.equal(failure.failedCommandIndex, 3);
+		assert.equal(failure.failureStage, 'contact_click_not_executed');
+
+		const id = seedUnverifiedForRecovery(ledger, {
+			failureMeta: {
+				stage: 'send_batch',
+				code: 'tool_error',
+				failedCommandIndex: failure.failedCommandIndex,
+				failedCommandKind: failure.failedCommandKind,
+				failureStage: failure.failureStage,
+				preSendProof: failure.preSendProof,
+				workerStep: 3,
+				workerError
+			}
+		});
+		const logLines = workerLogLinesFor(ledger, id);
+		const recovered = ledger.recoverPreSendFailure(id, {
+			workerError,
+			workerLogLines: logLines,
+			reason: 'alignment test for current buildSendCommands indices',
+			actor: 'freebuff-27',
+			recoveryRef: 'room-messages-3505-3507'
+		});
+		assert.equal(recovered.state, 'approved');
 	});
 });
 

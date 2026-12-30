@@ -32,6 +32,7 @@ import {
 	THREAD_VERIFICATION_EVAL_COMMAND,
 	buildOpenThreadCommand,
 	buildPreSendGuardCommand,
+	buildReadinessCommand,
 	buildSendCommands,
 	classifySendBatchFailure,
 	isLoginGateFailure,
@@ -289,7 +290,7 @@ test('happy path: guard, send and thread verification run in exactly one worker 
 
 		const commands = calls[0].commands;
 		assert.equal(commands[0], `goto ${LISTING_URL}`);
-		assert.equal(commands[1], 'wait 3000');
+		assert.equal(commands[1], buildReadinessCommand());
 		assert.equal(commands[2], buildPreSendGuardCommand(RECIPIENT));
 		assert.ok(commands[2].includes(PRE_SEND_GUARD_MARKER));
 		assert.ok(commands[2].includes(JSON.stringify(RECIPIENT.toLowerCase())));
@@ -1035,7 +1036,7 @@ test('contact selectors scope to the unique visible link and the fixture mirrors
 	const commands = buildSendCommands(LISTING_URL, MESSAGE, RECIPIENT, LISTING_TITLE);
 	assert.deepEqual(commands, [
 		`goto ${LISTING_URL}`,
-		'wait 3000',
+		buildReadinessCommand(),
 		buildPreSendGuardCommand(RECIPIENT),
 		`click ${JSON.stringify(CONTACT_LINK_SELECTOR)}`,
 		'wait 3000',

@@ -225,6 +225,23 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
       const state = readState();
       const tab = currentTabId ? state.tabs.find((entry) => entry.id === currentTabId) : undefined;
       if (!tab) throw new Error("no current tab for eval");
+      if (line.includes("PRE_SEND_READY_TIMEOUT")) {
+        const state = readState();
+        const tab = currentTabId ? state.tabs.find((entry) => entry.id === currentTabId) : undefined;
+        if (!tab) throw new Error("no current tab for eval");
+        const linkMode = process.env.FAKE_MCP_WG_CONTACT_LINK_MODE ?? "one";
+        if (
+          LOGGED_OUT ||
+          linkMode !== "one" ||
+          !tab.url.includes("wg-gesucht.de") ||
+          tab.url.includes("/nachricht-senden/") ||
+          tab.url.includes("/nachrichten.html")
+        ) {
+          throw new Error("PRE_SEND_READY_TIMEOUT");
+        }
+        outputs.push(`✓ ${line}\ncontact_ready`);
+        continue;
+      }
       if (line.includes("PRE_SEND_LOGIN_REQUIRED")) {
         if (line.includes("nachricht-senden")) {
           // WG pre-click guard: the logged-in listing page must be open, show
