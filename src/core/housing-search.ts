@@ -85,6 +85,15 @@ export function deduplicateCandidates(
 	return candidates.filter((candidate) => !existingKeys.has(candidateKey(candidate)));
 }
 
+export type ModelFilterDecision = {
+	passed: boolean;
+	flagged: boolean;
+	reasons: string[];
+	models: string[];
+};
+
+export type ModelFilterFn = (candidate: HousingSearchCandidate) => ModelFilterDecision;
+
 export type PreparedDraft = {
 	candidate: HousingSearchCandidate;
 	requestId: string;
@@ -124,6 +133,8 @@ export type SearchRoundResult = {
 	accepted: HousingSearchCandidate[];
 	rejected: Array<{ candidate: HousingSearchCandidate; reasons: string[] }>;
 	newCandidates: HousingSearchCandidate[];
+	modelPassed: HousingSearchCandidate[];
+	modelFlagged: Array<{ candidate: HousingSearchCandidate; decision: ModelFilterDecision }>;
 	drafts: PreparedDraft[];
 	pollIds: string[];
 };
@@ -136,15 +147,37 @@ export function runHousingSearchRound(options: {
 	buildMessage: (candidate: HousingSearchCandidate) => string;
 	actor: string;
 	createPoll: PollCreator;
+	modelFilter?: ModelFilterFn;
 }): SearchRoundResult {
 	const filtered = filterSearchCandidates(options.candidates, options.criteria);
 	const newCandidates = deduplicateCandidates(filtered.accepted, options.existingKeys);
-	const drafts = prepareDrafts(newCandidates, options.ledger, options.buildMessage, options.actor);
+
+	// Required model-filter step: every offer must pass a simple-model text check
+	// before a draft is created. Disagreement between models flags the candidate
+	// for agent review and blocks drafting until resolved.
+	const modelPassed: HousingSearchCandidate[] = [];
+	const modelFlagged: Array<{ candidate: HousingSearchCandidate; decision: ModelFilterDecision }> = [];
+	for (const candidate of newCandidates) {
+		if (options.modelFilter) {
+			const decision = options.modelFilter(candidate);
+			if (decision.passed && !decision.flagged) {
+				modelPassed.push(candidate);
+			} else {
+				modelFlagged.push({ candidate, decision });
+			}
+		} else {
+			modelPassed.push(candidate);
+		}
+	}
+
+	const drafts = prepareDrafts(modelPassed, options.ledger, options.buildMessage, options.actor);
 	const pollIds = createPollsForDrafts(drafts, options.createPoll);
 	return {
 		accepted: filtered.accepted,
 		rejected: filtered.rejected,
 		newCandidates,
+		modelPassed,
+		modelFlagged,
 		drafts,
 		pollIds
 	};
