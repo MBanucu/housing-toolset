@@ -212,28 +212,25 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
       throw new Error("tab new is not available to callers");
     }
 
-    const evalHtmlMatch = /^eval\s+document\.documentElement\.outerHTML$/i.exec(line);
-    if (evalHtmlMatch) {
+    const evalMatch = /^eval\b/i.exec(line);
+    if (evalMatch) {
       const state = readState();
       const tab = currentTabId ? state.tabs.find((entry) => entry.id === currentTabId) : undefined;
       if (!tab) throw new Error("no current tab for eval");
-      let html = "";
-      if (tab.url.includes("/m-nachrichten.html")) {
-        const file = process.env.FAKE_MCP_MESSAGES_HTML;
-        if (file && fs.existsSync(file)) {
-          html = fs.readFileSync(file, "utf8");
-        } else {
-          const escape = (text: string) =>
-            text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "<br>");
-          html = `<html><body>Nachrichten<ul class="MessageList">${state.sentMessages
-            .map((entry) => `<li data-testid="${entry.messageId}"><div data-testid="OUTBOUND">${escape(entry.message)}</div></li>`)
-            .join("")}</ul></body></html>`;
-        }
-      } else {
-        const file = process.env.FAKE_MCP_LISTING_HTML;
-        html = file && fs.existsSync(file) ? fs.readFileSync(file, "utf8") : `<html><body>${pageText(tab, state)}</body></html>`;
+      if (line.includes("PRE_SEND_LOGIN_REQUIRED")) {
+        if (LOGGED_OUT || !tab.url.includes("/s-anzeige/")) throw new Error("PRE_SEND_LOGIN_REQUIRED");
+        outputs.push("contact_ready");
+        continue;
       }
-      outputs.push(html);
+      // Mirror the real daemon: `eval` prints compactJson(result) capped at
+      // 10,000 characters by default (READ_CAP); the test can lower the cap to
+      // prove that a truncated payload never verifies.
+      const resultFile = process.env.FAKE_MCP_EVAL_RESULT;
+      if (!resultFile || !fs.existsSync(resultFile)) throw new Error("fake daemon eval result is not configured");
+      const value = JSON.parse(fs.readFileSync(resultFile, "utf8"));
+      const cap = Number(process.env.FAKE_MCP_EVAL_MAX_CHARS ?? "10000") || 10000;
+      const json = JSON.stringify(value);
+      outputs.push(json.length > cap ? json.slice(0, cap) : json);
       continue;
     }
 

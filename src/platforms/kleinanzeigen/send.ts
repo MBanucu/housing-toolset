@@ -5,23 +5,28 @@
 // or any other internal endpoint, never reads CSRF values or cookies, and
 // never logs secrets. Every state change goes through the SQLite ledger.
 //
-// One send is one worker batch in one tab: open the listing, open the contact
-// dialog, fill the exact approved text, click the visible send control, open
-// the platform's messages page and read its HTML from the same tab. The
-// worker closes the owned tab once at the end of the batch.
+// One send is one worker batch in one tab: open the listing, run a contact
+// button guard eval, open the contact dialog, fill the exact approved text,
+// click the visible send control, open the platform's messages page and read
+// a bounded verification payload from the same tab. The worker closes the
+// owned tab once at the end of the batch.
+//
+// The real Browser MCP `eval` prints `compactJson(result)` capped at 10,000
+// characters by default, so the verification eval returns a small structured
+// payload (recipient list names, header ad title, last outbound bubbles) that
+// fits that cap; the adapter decodes the JSON string. A truncated or
+// unparseable payload ends terminal `sent_unverified`.
 //
 // The contact button, dialog field, send button and messages-page selectors
 // below were checked read-only against the real logged-in pages on
-// 2026-12-30. The `eval document.documentElement.outerHTML` line is the read
-// of the verification HTML from the same tab and must be checked against the
-// real daemon before the first live send. Tests use an injected worker port
+// 2026-12-30. Tests use an injected worker port, the fake Browser MCP daemon
 // and saved HTML.
 
 import { HousingToolsetError } from '../../core/errors.ts';
 import { sha256Hex, type HousingLedger, type RequestRecord } from '../../core/ledger.ts';
 import { assertTransition } from '../../core/state-machine.ts';
 import { classifyKarlsruheLocation } from './city.ts';
-import { verifyMessageInThreads } from './messages.ts';
+import { parseVerificationPayload, verifyMessageInPayload } from './messages.ts';
 import { parseListingHtml } from './parse.ts';
 import { tryParseListingUrl } from './url.ts';
 
@@ -33,9 +38,20 @@ export const CONTACT_BUTTON_SELECTOR = '#viewad-contact-button';
 // commands quote them as targets.
 export const MESSAGE_FIELD_SELECTOR = 'dialog[aria-modal=true] textarea';
 export const SUBMIT_BUTTON_SELECTOR = 'dialog[aria-modal=true] .flex.justify-end.mt-large button';
-// Read the rendered HTML of the current tab (the messages page) so the
-// verification parser reads the page from the same tab and batch.
-export const PAGE_HTML_COMMAND = 'eval document.documentElement.outerHTML';
+// Guard before any click: the real logged-in contact button must exist. When
+// Chrome is logged out or the listing changed, this throws and the worker
+// stops the batch before the contact click, fill or send click. The adapter
+// maps this marker to `login_required` and keeps the draft approved.
+export const LOGIN_GATE_MARKER = 'PRE_SEND_LOGIN_REQUIRED';
+export const LOGIN_GATE_EVAL_COMMAND = `eval (()=>{if(!document.querySelector('#viewad-contact-button')){throw new Error('${LOGIN_GATE_MARKER}')}return 'contact_ready'})()`;
+// Bounded verification payload from the messages page in the same tab: the
+// first conversation list entries (names), the selected wrapper header title,
+// and the last three OUTBOUND bubbles (id and text, each text capped at 6000
+// characters). JSON-encoded by the daemon's compactJson; no tokens, cookies
+// or account identifiers are read.
+export const VERIFICATION_EVAL_COMMAND = String.raw`eval (()=>{const t=(e)=>e?String(e.innerText||'').replace(/\u00a0/g,' ').replace(/\r\n/g,'\n').split('\n').map((l)=>l.replace(/[ \t]+$/g,'')).join('\n').trim():'';const list=document.querySelector('[data-testid="conversation-list"]');const recipients=list?Array.from(list.querySelectorAll('article.ConversationListItem')).slice(0,10).map((a)=>(a.innerText||'').replace(/\s+/g,' ').trim().slice(0,120)):[];const wrap=document.querySelector('[data-testid="conversation-wrapper"]');const header=wrap?wrap.querySelector('header'):null;const title=header?(header.innerText||'').replace(/\s+/g,' ').trim().slice(0,300):'';const outbound=wrap?Array.from(wrap.querySelectorAll('ul.MessageList li')).map((li)=>{const el=li.querySelector('[data-testid="OUTBOUND"]');if(!el)return null;return {id:li.getAttribute('data-testid')||null,text:t(el).slice(0,6000)}}).filter(Boolean).slice(-3):[];return {recipients,title,outbound}})()`;
+// Kept for compatibility with docs/tests that referred to the old read.
+export const PAGE_HTML_COMMAND = VERIFICATION_EVAL_COMMAND;
 export const DIALOG_WAIT_MS = 1200;
 export const SEND_WAIT_MS = 2500;
 export const MESSAGES_WAIT_MS = 3500;
@@ -115,6 +131,7 @@ export function detectLoginWall(text: string): boolean {
 export function buildSendCommands(listingUrl: string, messageText: string): string[] {
   return [
     `goto ${listingUrl}`,
+    LOGIN_GATE_EVAL_COMMAND,
     `click ${CONTACT_BUTTON_SELECTOR}`,
     `wait ${DIALOG_WAIT_MS}`,
     `fill ${JSON.stringify(MESSAGE_FIELD_SELECTOR)} ${JSON.stringify(messageText)}`,
@@ -122,17 +139,24 @@ export function buildSendCommands(listingUrl: string, messageText: string): stri
     `wait ${SEND_WAIT_MS}`,
     `goto ${MESSAGES_URL}`,
     `wait ${MESSAGES_WAIT_MS}`,
-    PAGE_HTML_COMMAND
+    VERIFICATION_EVAL_COMMAND
   ];
 }
 
-/** The messages-page HTML is the last output of the single send batch. */
-export function extractMessagesHtml(result: WorkerRunResult): string | null {
+/** The verification payload is the last output of the single send batch. */
+export function extractVerificationOutput(result: WorkerRunResult): string | null {
   if (Array.isArray(result.outputs) && result.outputs.length > 0) {
     const last = result.outputs[result.outputs.length - 1];
-    return typeof last === 'string' && last.includes('<') ? last : null;
+    return typeof last === 'string' && last.trim() !== '' ? last : null;
   }
   return null;
+}
+
+/** True when the batch stopped at the pre-click contact-button guard. */
+export function isLoginGateFailure(result: WorkerRunResult): boolean {
+  if (result.ok) return false;
+  const text = `${result.message ?? ''}\n${result.output ?? ''}`;
+  return text.includes(LOGIN_GATE_MARKER);
 }
 
 async function runWorker(
@@ -329,6 +353,20 @@ export async function runGuardedSend(
       pageTitle: batch.title ?? ''
     });
   }
+  // The pre-click guard failed: Chrome is logged out (or the contact button is
+  // not available). Nothing was clicked, filled or sent, so the draft goes
+  // back to approved and can be sent again after login.
+  if (isLoginGateFailure(batch)) {
+    ledger.releaseLoginRequired(record.id, {
+      reason: 'login required before any click: contact button not available',
+      actor
+    });
+    throw new HousingToolsetError(
+      'login_required',
+      'not logged in on Kleinanzeigen or the contact button is not available; log in in Chrome, then send the same approved draft again',
+      { requestId: record.id, state: 'approved', code: batch.code ?? 'tool_error' }
+    );
+  }
   if (!batch.ok) {
     ledger.recordEvent(record.id, {
       event: 'send_error',
@@ -353,34 +391,24 @@ export async function runGuardedSend(
     metadata: { approvalRef: record.approval_ref, messageSha256: record.message_sha256 }
   });
 
-  // 7. Verify in the platform's own messages page using the HTML the batch
-  //    read from the same tab. A toast or button state is never accepted as
-  //    proof.
-  const messagesHtml = extractMessagesHtml(batch);
-  if (!messagesHtml) {
+  // 7. Verify in the platform's own messages page using the bounded payload
+  //    the batch read from the same tab. A toast or button state is never
+  //    accepted as proof; a truncated or malformed payload never verifies.
+  const rawVerification = extractVerificationOutput(batch);
+  const payload = parseVerificationPayload(rawVerification);
+  if (!payload) {
     ledger.markSentUnverified(record.id, {
-      reason: 'the messages-page HTML was not returned by the send batch; outcome unverified',
+      reason: 'the messages-page verification payload was missing or invalid; outcome unverified',
       actor
     });
     throw new HousingToolsetError(
       'sent_unverified',
-      'the send batch returned no messages-page HTML; the outcome is unverified and the request is terminal',
-      { requestId: record.id, state: 'sent_unverified', reason: 'messages_html_missing' }
+      'the send batch returned no usable verification payload; the outcome is unverified and the request is terminal',
+      { requestId: record.id, state: 'sent_unverified', reason: 'verification_payload_invalid' }
     );
   }
-  if (detectLoginWall(messagesHtml)) {
-    ledger.markSentUnverified(record.id, {
-      reason: 'the messages page showed a login wall; outcome unverified',
-      actor
-    });
-    throw new HousingToolsetError('sent_unverified', 'the messages page showed a login wall; outcome unverified', {
-      requestId: record.id,
-      state: 'sent_unverified',
-      reason: 'login_wall'
-    });
-  }
 
-  const verification = verifyMessageInThreads(messagesHtml, {
+  const verification = verifyMessageInPayload(payload, {
     recipientName: record.recipient_name,
     listingTitle: listing.title,
     messageText: record.message_text

@@ -392,8 +392,14 @@ export class HousingLedger {
 
 		return this.transaction(() => {
 			const record = this.requireRow(id);
-			// invalid state first: a terminal or already approved draft cannot be re-approved
-			assertTransition(record.state, 'approved');
+			// Only a prepared draft can be approved; releasing a pre-send login gate
+			// returns to approved through releaseLoginRequired, not through approve.
+			if (record.state !== 'prepared') {
+				throw new HousingToolsetError('invalid_transition', `approve requires state prepared (current ${record.state})`, {
+					from: record.state,
+					to: 'approved'
+				});
+			}
 			if (record.message_sha256 !== messageSha256) {
 				throw new HousingToolsetError('approval_mismatch', 'approval hash does not match the prepared draft', {
 					expected: record.message_sha256,
@@ -465,6 +471,22 @@ export class HousingLedger {
 				actor: input.actor,
 				fields: { sent_at: sentAt, conversation_id: conversationId, platform_message_id: platformMessageId },
 				metadata: { sentAt, conversationId, platformMessageId }
+			});
+		});
+	}
+
+	// A pre-send login gate (for example the batch's first contact-button guard
+	// failing because Chrome is logged out) means nothing was clicked or sent.
+	// The draft goes back to approved so the same approved draft can be sent
+	// after login, without creating a new draft or contact.
+	releaseLoginRequired(id: string, input: { reason: string; actor?: string }): RequestRecord {
+		const reason = requireText(input.reason, 'reason', 1_000);
+		return this.transaction(() => {
+			const record = this.requireRow(id);
+			return this.transition(record, 'approved', 'login_required', {
+				actor: input.actor,
+				reason,
+				metadata: { reason }
 			});
 		});
 	}

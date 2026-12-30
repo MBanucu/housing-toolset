@@ -1,8 +1,9 @@
 // Draft/approval state machine for a housing request.
 //
 //   prepared -> approved -> sending -> sent -> verified
-//                    \          \-> sent_unverified (terminal, never retried)
-//                     \-> failed (terminal, nothing reached the platform)
+//                    \       \  \-> sent_unverified (terminal, never retried)
+//                     \       \-> approved (login_required before any click; retry after login)
+//                      \-> failed (terminal, nothing reached the platform)
 //
 // Every transition is checked here; the ledger only calls assertTransition.
 
@@ -25,7 +26,7 @@ export const TERMINAL_STATES: readonly RequestState[] = ['verified', 'failed', '
 export const ALLOWED_TRANSITIONS: Readonly<Record<RequestState, readonly RequestState[]>> = {
 	prepared: ['approved', 'failed'],
 	approved: ['sending', 'failed'],
-	sending: ['sent', 'sent_unverified', 'failed'],
+	sending: ['sent', 'sent_unverified', 'failed', 'approved'],
 	sent: ['verified'],
 	verified: [],
 	failed: [],

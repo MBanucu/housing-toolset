@@ -1,8 +1,9 @@
 // Offline tests for the guarded Kleinanzeigen send path (single batch).
 // No network, no real browser, no real account. The browser worker and the
 // listing page read are injected fakes; the ledger is a temporary state
-// directory. One test also runs the real worker against the fake Browser MCP
-// daemon to prove one batch and one tab open/close.
+// directory. Two tests also run the real worker against the fake Browser MCP
+// daemon to prove one batch, one tab open/close, the JSON-encoded capped eval
+// output and the pre-send login gate.
 
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -14,13 +15,19 @@ import { HousingToolsetError, isHousingToolsetError } from '../../src/core/error
 import { HousingLedger, type RequestRecord } from '../../src/core/ledger.ts';
 import { runBrowserCommands } from '../../src/browser/client.ts';
 import { cleanupSandbox, makeSandbox, readFakeState, readLog, startWorker, stopWorkerProc } from '../browser/helpers.ts';
-import { verifyMessageInThreads } from '../../src/platforms/kleinanzeigen/messages.ts';
+import {
+	parseVerificationPayload,
+	verifyMessageInPayload,
+	verifyMessageInThreads
+} from '../../src/platforms/kleinanzeigen/messages.ts';
 import { createWorkerPort } from '../../src/platforms/kleinanzeigen/live.ts';
 import {
+	LOGIN_GATE_EVAL_COMMAND,
+	LOGIN_GATE_MARKER,
 	MESSAGES_URL,
 	MESSAGE_FIELD_SELECTOR,
-	PAGE_HTML_COMMAND,
 	SUBMIT_BUTTON_SELECTOR,
+	VERIFICATION_EVAL_COMMAND,
 	buildSendCommands,
 	runGuardedSend,
 	type PageReadResult,
@@ -36,6 +43,7 @@ const LISTING_URL = 'https://www.kleinanzeigen.de/s-anzeige/moebliertes-wg-zimme
 const AD_ID = '3607062728';
 const RECIPIENT = 'S.B';
 const LISTING_TITLE = 'Möbliertes WG-Zimmer in Karlsruhe-Mühlburg – ab sofort frei!';
+const MESSAGE_ID = '8f14e45f-ea2c-4c1a-9b7d-3c2a1b4c5d6e';
 const MESSAGE = [
 	'Guten Tag,',
 	'',
@@ -130,17 +138,43 @@ function messagesPage(threads: ThreadSpec[]): string {
 	</body></html>`;
 }
 
-const DEFAULT_MESSAGES = messagesPage([{ messageId: '8f14e45f-ea2c-4c1a-9b7d-3c2a1b4c5d6e' }]);
+// The bounded structured payload the verification eval returns from the
+// rendered messages page. The daemon prints it as compactJson (a JSON object
+// string) capped at 10,000 characters.
+function verificationPayload(threads: ThreadSpec[]): Record<string, unknown> {
+	const main = threads[0];
+	const recipients = threads.map((thread) => {
+		const recipient = thread.recipient ?? RECIPIENT;
+		const title = thread.title ?? LISTING_TITLE;
+		return `${recipient} Heute 7:52 ${title} Guten Tag, ich interessiere mich für Ihre Anzeige …`.slice(0, 120);
+	});
+	if (!main) return { recipients: [], title: '', outbound: [] };
+	const outbound =
+		main.direction === 'incoming'
+			? []
+			: [{ id: main.messageId ?? MESSAGE_ID, text: main.message ?? MESSAGE }];
+	return {
+		recipients,
+		title: (main.title ?? LISTING_TITLE).slice(0, 300),
+		outbound: outbound.slice(-3)
+	};
+}
 
-function makeWorker(overrides: { result?: WorkerRunResult; messagesHtml?: string | null } = {}) {
+function payloadJson(threads: ThreadSpec[]): string {
+	return JSON.stringify(verificationPayload(threads));
+}
+
+const DEFAULT_PAYLOAD = payloadJson([{ messageId: MESSAGE_ID }]);
+
+function makeWorker(overrides: { result?: WorkerRunResult; verificationOutput?: string | null } = {}) {
 	const calls: Array<{ commands: string[]; agent: string; blocked: string[] }> = [];
 	const worker: SendWorkerPort = {
 		async run(agent, commands, options) {
 			calls.push({ commands: [...commands], agent, blocked: options.blockedUrlPatterns ?? [] });
 			if (overrides.result) return overrides.result;
-			const html = overrides.messagesHtml === undefined ? DEFAULT_MESSAGES : overrides.messagesHtml;
 			const outputs = [
 				`navigated to ${LISTING_URL}`,
+				'contact_ready',
 				'clicked #viewad-contact-button',
 				'waited',
 				'filled dialog[aria-modal=true] textarea',
@@ -149,7 +183,9 @@ function makeWorker(overrides: { result?: WorkerRunResult; messagesHtml?: string
 				`navigated to ${MESSAGES_URL}`,
 				'waited'
 			];
-			if (html !== null) outputs.push(html);
+			if (overrides.verificationOutput !== null) {
+				outputs.push(overrides.verificationOutput ?? DEFAULT_PAYLOAD);
+			}
 			return { ok: true, outputs };
 		}
 	};
@@ -237,14 +273,14 @@ test('happy path: listing check, fill, send and verification run in exactly one 
 		assert.equal(result.status, 'verified');
 		assert.equal(result.threadUrl, MESSAGES_URL);
 		assert.equal(result.conversationId, null);
-		assert.equal(result.messageId, '8f14e45f-ea2c-4c1a-9b7d-3c2a1b4c5d6e');
+		assert.equal(result.messageId, MESSAGE_ID);
 		assert.equal(result.title, LISTING_TITLE);
 
 		const record = h.ledger.get(h.id)!;
 		assert.equal(record.state, 'verified');
 		assert.equal(record.verified_thread_url, result.threadUrl);
 		assert.equal(record.conversation_id, null);
-		assert.equal(record.platform_message_id, '8f14e45f-ea2c-4c1a-9b7d-3c2a1b4c5d6e');
+		assert.equal(record.platform_message_id, MESSAGE_ID);
 		assert.ok(record.sent_at);
 
 		const events = h.ledger.auditEvents(h.id).map((event) => event.event);
@@ -255,12 +291,13 @@ test('happy path: listing check, fill, send and verification run in exactly one 
 		assert.equal(calls[0].agent, 'freebuff-26');
 		assert.deepEqual(calls[0].commands, buildSendCommands(LISTING_URL, MESSAGE));
 		assert.equal(calls[0].commands[0], `goto ${LISTING_URL}`);
-		assert.equal(calls[0].commands[1], 'click #viewad-contact-button');
-		assert.match(calls[0].commands[2], /^wait \d+$/);
+		assert.equal(calls[0].commands[1], LOGIN_GATE_EVAL_COMMAND);
+		assert.equal(calls[0].commands[2], 'click #viewad-contact-button');
+		assert.match(calls[0].commands[3], /^wait \d+$/);
 		assert.ok(calls[0].commands.includes(`fill ${JSON.stringify(MESSAGE_FIELD_SELECTOR)} ${JSON.stringify(MESSAGE)}`));
 		assert.ok(calls[0].commands.includes(`click ${JSON.stringify(SUBMIT_BUTTON_SELECTOR)}`));
 		assert.ok(calls[0].commands.includes(`goto ${MESSAGES_URL}`));
-		assert.equal(calls[0].commands.at(-1), PAGE_HTML_COMMAND);
+		assert.equal(calls[0].commands.at(-1), VERIFICATION_EVAL_COMMAND);
 		assert.equal(calls[0].commands.filter((line) => line.startsWith('goto ')).length, 2);
 		assert.ok(calls[0].blocked.includes('captcha'));
 		for (const line of calls[0].commands) {
@@ -273,10 +310,62 @@ test('happy path: listing check, fill, send and verification run in exactly one 
 	}
 });
 
+test('verification payload decoding accepts compactJson objects, JSON-encoded strings and rejects truncation', async () => {
+	// The daemon prints compactJson(result): a JSON object string.
+	const payload = verificationPayload([{ messageId: MESSAGE_ID }]);
+	const decoded = parseVerificationPayload(JSON.stringify(payload));
+	assert.ok(decoded);
+	assert.equal(decoded.recipients.length, 1);
+	assert.equal(decoded.outbound[0].id, MESSAGE_ID);
+
+	// If the eval returned a string, compactJson gives a JSON-encoded string
+	// that decodes to the JSON object string.
+	const doubleEncoded = JSON.stringify(JSON.stringify(payload));
+	const decodedDouble = parseVerificationPayload(doubleEncoded);
+	assert.ok(decodedDouble);
+	assert.equal(decodedDouble.title, LISTING_TITLE);
+
+	// A truncated payload (daemon 10,000-character cap) never verifies.
+	const truncated = JSON.stringify(payload).slice(0, 40);
+	assert.equal(parseVerificationPayload(truncated), null);
+
+	const h = seed();
+	try {
+		const { worker } = makeWorker({ verificationOutput: doubleEncoded });
+		const result = await runGuardedSend(h.ledger, h.id, {
+			agent: 'freebuff-26',
+			worker,
+			pages: makePages({ status: 200, html: loggedInListing() })
+		});
+		assert.equal(result.status, 'verified');
+		assert.equal(result.messageId, MESSAGE_ID);
+	} finally {
+		h.cleanup();
+	}
+
+	const cut = seed();
+	try {
+		const { worker } = makeWorker({ verificationOutput: truncated });
+		const error = await expectError(
+			() =>
+				runGuardedSend(cut.ledger, cut.id, {
+					agent: 'freebuff-26',
+					worker,
+					pages: makePages({ status: 200, html: loggedInListing() })
+				}),
+			'sent_unverified'
+		);
+		assert.equal(error.details.reason, 'verification_payload_invalid');
+		assert.equal(cut.ledger.get(cut.id)!.state, 'sent_unverified');
+	} finally {
+		cut.cleanup();
+	}
+});
+
 test('send click appears to succeed but the thread is missing: sent_unverified, no retry', async () => {
 	const h = seed();
 	try {
-		const { worker, calls } = makeWorker({ messagesHtml: messagesPage([]) });
+		const { worker, calls } = makeWorker({ verificationOutput: payloadJson([]) });
 		const error = await expectError(
 			() =>
 				runGuardedSend(h.ledger, h.id, {
@@ -308,10 +397,10 @@ test('send click appears to succeed but the thread is missing: sent_unverified, 
 	}
 });
 
-test('missing messages-page HTML from the batch is sent_unverified', async () => {
+test('missing or invalid verification output from the batch is sent_unverified', async () => {
 	const h = seed();
 	try {
-		const { worker, calls } = makeWorker({ messagesHtml: null });
+		const { worker, calls } = makeWorker({ verificationOutput: null });
 		const error = await expectError(
 			() =>
 				runGuardedSend(h.ledger, h.id, {
@@ -321,7 +410,7 @@ test('missing messages-page HTML from the batch is sent_unverified', async () =>
 				}),
 			'sent_unverified'
 		);
-		assert.equal(error.details.reason, 'messages_html_missing');
+		assert.equal(error.details.reason, 'verification_payload_invalid');
 		assert.equal(calls.length, 1);
 		assert.equal(h.ledger.get(h.id)!.state, 'sent_unverified');
 	} finally {
@@ -332,7 +421,9 @@ test('missing messages-page HTML from the batch is sent_unverified', async () =>
 test('thread with a different message text does not verify', async () => {
 	const h = seed();
 	try {
-		const { worker } = makeWorker({ messagesHtml: messagesPage([{ message: `${MESSAGE}\nPS: anders` }]) });
+		const { worker } = makeWorker({
+			verificationOutput: payloadJson([{ message: `${MESSAGE}\nPS: anders` }])
+		});
 		await expectError(
 			() =>
 				runGuardedSend(h.ledger, h.id, {
@@ -450,10 +541,50 @@ test('logged-out listing in logged-in mode: login_required, no browser batch, st
 	}
 });
 
-test('public listing check mode: the batch contact-button click is the login gate', async () => {
+test('pre-click login gate in the batch keeps the draft approved and can be sent after login', async () => {
+	const h = seed();
+	try {
+		const gate = makeWorker({
+			result: { ok: false, code: 'tool_error', message: `Error: ${LOGIN_GATE_MARKER}` }
+		});
+		const error = await expectError(
+			() =>
+				runGuardedSend(h.ledger, h.id, {
+					agent: 'freebuff-26',
+					worker: gate.worker,
+					pages: makePages({ status: 200, html: LISTING_FIXTURE }),
+					listingCheck: 'public'
+				}),
+			'login_required'
+		);
+		assert.equal(error.details.state, 'approved');
+		assert.equal(gate.calls.length, 1);
+		assert.equal(h.ledger.get(h.id)!.state, 'approved');
+		const events = h.ledger.auditEvents(h.id).map((event) => event.event);
+		assert.deepEqual(events, ['prepared', 'approved', 'send_started', 'login_required']);
+		assert.equal(h.ledger.get(h.id)!.last_error, null);
+
+		// After login the same approved draft and hash can be sent again in one
+		// new batch; no new draft is created.
+		const ok = makeWorker();
+		const result = await runGuardedSend(h.ledger, h.id, {
+			agent: 'freebuff-26',
+			worker: ok.worker,
+			pages: makePages({ status: 200, html: LISTING_FIXTURE }),
+			listingCheck: 'public'
+		});
+		assert.equal(result.status, 'verified');
+		assert.equal(ok.calls.length, 1);
+		assert.equal(h.ledger.list().length, 1);
+	} finally {
+		h.cleanup();
+	}
+});
+
+test('public listing check mode: the batch contact-button guard is the login gate', async () => {
 	// Public (logged-out) listing HTML has the login gate and no contact form;
 	// public mode still verifies liveness, ad id, city, poster and title and
-	// runs the one batch, where a logged-out contact button cannot be clicked.
+	// runs the one batch, where the pre-click guard checks the real button.
 	const h = seed();
 	try {
 		const { worker, calls } = makeWorker();
@@ -622,17 +753,16 @@ test('worker error in the send batch is uncertain: terminal sent_unverified, nev
 
 test('messages parser matches real messages-page markup and exact approved text', () => {
 	const input = { recipientName: RECIPIENT, listingTitle: LISTING_TITLE, messageText: MESSAGE };
-	const messageId = '8f14e45f-ea2c-4c1a-9b7d-3c2a1b4c5d6e';
-	const found = verifyMessageInThreads(messagesPage([{ messageId }]), input);
+	const found = verifyMessageInThreads(messagesPage([{ messageId: MESSAGE_ID }]), input);
 	assert.equal(found.found, true);
 	assert.equal(found.threadUrl, MESSAGES_URL);
 	assert.equal(found.conversationId, null);
-	assert.equal(found.messageId, messageId);
+	assert.equal(found.messageId, MESSAGE_ID);
 
 	const fromFixture = verifyMessageInThreads(MESSAGES_FIXTURE, input);
 	assert.equal(fromFixture.found, true);
 	assert.equal(fromFixture.threadUrl, MESSAGES_URL);
-	assert.equal(fromFixture.messageId, messageId);
+	assert.equal(fromFixture.messageId, MESSAGE_ID);
 
 	const otherRecipient = verifyMessageInThreads(messagesPage([{ recipient: 'A.B' }]), input);
 	assert.equal(otherRecipient.found, false);
@@ -668,16 +798,36 @@ test('messages parser matches real messages-page markup and exact approved text'
 	assert.equal(verifyMessageInThreads('<html>Hallo</html>', input).reason, 'not_a_messages_page');
 });
 
+test('verification payload carries the same checks as the HTML parser', () => {
+	const input = { recipientName: RECIPIENT, listingTitle: LISTING_TITLE, messageText: MESSAGE };
+	const parsed = (threads: ThreadSpec[]) => parseVerificationPayload(payloadJson(threads))!;
+
+	const found = verifyMessageInPayload(parsed([{ messageId: MESSAGE_ID }]), input);
+	assert.equal(found.found, true);
+	assert.equal(found.threadUrl, MESSAGES_URL);
+	assert.equal(found.conversationId, null);
+	assert.equal(found.messageId, MESSAGE_ID);
+
+	assert.equal(verifyMessageInPayload(parsed([{ recipient: 'A.B' }]), input).reason, 'recipient_not_found');
+	assert.equal(verifyMessageInPayload(parsed([{ title: 'Andere Wohnung' }]), input).reason, 'listing_title_not_found');
+	assert.equal(verifyMessageInPayload(parsed([{ direction: 'incoming' }]), input).reason, 'message_text_not_found');
+	assert.equal(
+		verifyMessageInPayload(parsed([{ message: `${MESSAGE}\nPS: anders` }]), input).reason,
+		'message_text_not_found'
+	);
+	assert.equal(verifyMessageInPayload(parsed([]), input).reason, 'empty_page');
+});
+
 test('one batch in one tab against the fake Browser MCP daemon: send, verify, one tab open and close', async () => {
 	const sandbox = makeSandbox();
 	let proc: Awaited<ReturnType<typeof startWorker>> | null = null;
 	const dir = mkdtempSync(join(tmpdir(), 'housing-send-daemon-'));
 	const ledger = new HousingLedger({ stateDir: join(dir, 'state') });
 	try {
-		const messagesFile = join(dir, 'messages.html');
-		writeFileSync(messagesFile, DEFAULT_MESSAGES, 'utf8');
+		const payloadFile = join(dir, 'verification-payload.json');
+		writeFileSync(payloadFile, JSON.stringify(verificationPayload([{ messageId: MESSAGE_ID }])), 'utf8');
 		proc = await startWorker(sandbox, {
-			FAKE_MCP_MESSAGES_HTML: messagesFile,
+			FAKE_MCP_EVAL_RESULT: payloadFile,
 			FAKE_MCP_FAST_WAITS: '1'
 		});
 
@@ -705,7 +855,7 @@ test('one batch in one tab against the fake Browser MCP daemon: send, verify, on
 			pages: makePages({ status: 200, html: loggedInListing() })
 		});
 		assert.equal(result.status, 'verified');
-		assert.equal(result.messageId, '8f14e45f-ea2c-4c1a-9b7d-3c2a1b4c5d6e');
+		assert.equal(result.messageId, MESSAGE_ID);
 		assert.equal(ledger.get(approved.id)!.state, 'verified');
 
 		const fake = readFakeState(sandbox);
@@ -732,6 +882,106 @@ test('one batch in one tab against the fake Browser MCP daemon: send, verify, on
 		);
 		assert.equal(oldSyntax.ok, false);
 		assert.equal(readFakeState(sandbox).sentMessages.length, 1);
+	} finally {
+		await stopWorkerProc(proc);
+		ledger.close();
+		rmSync(dir, { recursive: true, force: true });
+		cleanupSandbox(sandbox);
+	}
+});
+
+test('fake daemon cap truncation ends sent_unverified, not verified', async () => {
+	const sandbox = makeSandbox();
+	let proc: Awaited<ReturnType<typeof startWorker>> | null = null;
+	const dir = mkdtempSync(join(tmpdir(), 'housing-send-daemon-'));
+	const ledger = new HousingLedger({ stateDir: join(dir, 'state') });
+	try {
+		const payloadFile = join(dir, 'verification-payload.json');
+		writeFileSync(payloadFile, JSON.stringify(verificationPayload([{ messageId: MESSAGE_ID }])), 'utf8');
+		proc = await startWorker(sandbox, {
+			FAKE_MCP_EVAL_RESULT: payloadFile,
+			FAKE_MCP_EVAL_MAX_CHARS: '60',
+			FAKE_MCP_FAST_WAITS: '1'
+		});
+		const prepared = ledger.prepare(
+			{
+				platform: 'kleinanzeigen',
+				listingUrl: LISTING_URL,
+				listingId: AD_ID,
+				recipientName: RECIPIENT,
+				purpose: 'mietangebot',
+				messageText: MESSAGE
+			},
+			{ actor: 'freebuff-26' }
+		);
+		const approved = ledger.approve(
+			prepared.request.id,
+			{ approvalRef: 'msg-52', approver: 'michael', messageSha256: prepared.request.message_sha256 },
+			{ actor: 'michael' }
+		);
+		const error = await expectError(
+			() =>
+				runGuardedSend(ledger, approved.id, {
+					agent: 'freebuff-26',
+					worker: createWorkerPort({ home: sandbox.home }),
+					pages: makePages({ status: 200, html: loggedInListing() })
+				}),
+			'sent_unverified'
+		);
+		assert.equal(error.details.reason, 'verification_payload_invalid');
+		assert.equal(ledger.get(approved.id)!.state, 'sent_unverified');
+		assert.equal(readFakeState(sandbox).sentMessages.length, 1);
+	} finally {
+		await stopWorkerProc(proc);
+		ledger.close();
+		rmSync(dir, { recursive: true, force: true });
+		cleanupSandbox(sandbox);
+	}
+});
+
+test('fake daemon logged-out batch stops at the pre-click guard: one tab, login_required, draft stays approved', async () => {
+	const sandbox = makeSandbox();
+	let proc: Awaited<ReturnType<typeof startWorker>> | null = null;
+	const dir = mkdtempSync(join(tmpdir(), 'housing-send-daemon-'));
+	const ledger = new HousingLedger({ stateDir: join(dir, 'state') });
+	try {
+		proc = await startWorker(sandbox, { FAKE_MCP_LOGGED_OUT: '1', FAKE_MCP_FAST_WAITS: '1' });
+		const prepared = ledger.prepare(
+			{
+				platform: 'kleinanzeigen',
+				listingUrl: LISTING_URL,
+				listingId: AD_ID,
+				recipientName: RECIPIENT,
+				purpose: 'mietangebot',
+				messageText: MESSAGE
+			},
+			{ actor: 'freebuff-26' }
+		);
+		const approved = ledger.approve(
+			prepared.request.id,
+			{ approvalRef: 'msg-52', approver: 'michael', messageSha256: prepared.request.message_sha256 },
+			{ actor: 'michael' }
+		);
+		const error = await expectError(
+			() =>
+				runGuardedSend(ledger, approved.id, {
+					agent: 'freebuff-26',
+					worker: createWorkerPort({ home: sandbox.home }),
+					pages: makePages({ status: 200, html: LISTING_FIXTURE }),
+					listingCheck: 'public'
+				}),
+			'login_required'
+		);
+		assert.equal(error.details.state, 'approved');
+		assert.equal(ledger.get(approved.id)!.state, 'approved');
+		const fake = readFakeState(sandbox);
+		assert.equal(fake.sentMessages.length, 0);
+		assert.equal(fake.tabs.length, 0);
+		const events = readLog(sandbox).map((entry) => entry.event);
+		assert.equal(events.filter((event) => event === 'tab_open').length, 1);
+		assert.equal(events.filter((event) => event === 'tab_close').length, 1);
+		const audit = ledger.auditEvents(approved.id).map((event) => event.event);
+		assert.deepEqual(audit, ['prepared', 'approved', 'send_started', 'login_required']);
 	} finally {
 		await stopWorkerProc(proc);
 		ledger.close();
