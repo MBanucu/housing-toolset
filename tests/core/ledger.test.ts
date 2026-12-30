@@ -785,14 +785,20 @@ test('recoverPreSendFailure accepts metadata generated from the current buildSen
 		});
 		assert.equal(recovered.state, 'approved');
 
-		// Readiness eval at index 1 and the guard eval at index 2 are both before
-		// the contact-link click and must be recoverable with the current kinds.
-		for (const index of [1, 2]) {
+		// Readiness eval at index 1, guard eval at index 2, sticky-button click
+		// at index 3 and modal guard eval at index 4 are all before the
+		// contact-link click and must be recoverable with the current kinds.
+		for (const { index, kind } of [
+			{ index: 1, kind: 'eval' },
+			{ index: 2, kind: 'eval' },
+			{ index: 3, kind: 'click' },
+			{ index: 4, kind: 'eval' }
+		]) {
 			withLedger((preLedger) => {
 				const preError = `✗ step ${index}: ${commands[index]} — ReferenceError: document is not defined\nPage: ${WG_DRAFT.listingUrl} — "12 m2 – Helles WG-Zimmer in der Weststadt"`;
 				const preFailure = classifySendBatchFailure({ ok: false, code: 'tool_error', message: preError }, commands, MESSAGE);
 				assert.equal(preFailure.failedCommandIndex, index);
-				assert.equal(preFailure.failedCommandKind, 'eval');
+				assert.equal(preFailure.failedCommandKind, kind);
 				assert.equal(preFailure.failureStage, 'before_contact_click');
 				assert.equal(preFailure.preSendProof, true);
 				const preId = seedUnverifiedForRecovery(preLedger, {

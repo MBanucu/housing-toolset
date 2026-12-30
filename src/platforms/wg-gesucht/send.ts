@@ -305,7 +305,11 @@ export function classifySendBatchFailure(
 	if (strictProof && failedCommandIndex === WG_CONTACT_CLICK_COMMAND_INDEX) {
 		failureStage = 'contact_click_not_executed';
 		preSendProof = true;
-	} else if (failedCommandIndex === 0 || failedCommandIndex === 1 || failedCommandIndex === 2) {
+	} else if (
+		failedCommandIndex !== null &&
+		failedCommandIndex >= 0 &&
+		failedCommandIndex < WG_CONTACT_CLICK_COMMAND_INDEX
+	) {
 		failureStage = 'before_contact_click';
 		preSendProof = true;
 	} else if (failedCommandIndex !== null && failedCommandIndex > WG_CONTACT_CLICK_COMMAND_INDEX) {

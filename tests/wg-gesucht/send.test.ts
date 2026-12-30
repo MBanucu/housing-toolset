@@ -1479,15 +1479,20 @@ test('classifySendBatchFailure records pre-click contact-link ambiguity separate
 	assert.equal(strict.preSendProof, true);
 	assert.match(strict.workerError, /matched 3 elements/);
 
-	// A readiness or guard eval failure before the contact click is pre-send proof too.
-	for (const index of [1, 2]) {
+	// Readiness, guard and modal prep failures before the contact click are pre-send proof too.
+	for (const { index, kind } of [
+		{ index: 1, kind: 'eval' },
+		{ index: 2, kind: 'eval' },
+		{ index: 3, kind: 'click' },
+		{ index: 4, kind: 'eval' }
+	]) {
 		const pre = classifySendBatchFailure(
 			{ ok: false, code: 'tool_error', message: `✗ step ${index}: ${commands[index]} — ReferenceError: document is not defined` },
 			commands,
 			MESSAGE
 		);
 		assert.equal(pre.failedCommandIndex, index);
-		assert.equal(pre.failedCommandKind, 'eval');
+		assert.equal(pre.failedCommandKind, kind);
 		assert.equal(pre.failureStage, 'before_contact_click');
 		assert.equal(pre.preSendProof, true);
 	}
