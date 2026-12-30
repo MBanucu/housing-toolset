@@ -85,6 +85,7 @@ function usage(): string {
 		'          [--listing-id <id>] [--actor <name>]',
 		'  send <id>                      placeholder; validates the request and exits non-zero',
 		'  verify <id>                    placeholder; validates the request and exits non-zero',
+		'  thread <id>                    show recorded thread verification evidence',
 		'',
 		'Exit codes: 0 ok, 2 validation error, 3 not found, 4 state/approval conflict, 5 adapter not implemented.',
 		'State directory: $HOUSING_TOOLSET_HOME or ~/.local/share/housing-toolset.'
@@ -289,6 +290,42 @@ function run(argv: string[]): number {
 					'the thread verification adapter is not implemented in this issue; the request was not changed',
 					{ id: record.id, state: record.state }
 				);
+			}
+			case 'thread': {
+				const parsed = parse([]);
+				if (parsed.positionals.length !== 1) {
+					throw new HousingToolsetError('validation_error', 'thread needs exactly one request id');
+				}
+				const record = open().get(parsed.positionals[0]);
+				if (!record) {
+					throw new HousingToolsetError('not_found', `no request with id ${parsed.positionals[0]}`, {
+						id: parsed.positionals[0]
+					});
+				}
+				const view = {
+					ok: true,
+					id: record.id,
+					state: record.state,
+					platform: record.platform,
+					listingId: record.listing_id,
+					recipient: record.recipient_name,
+					verified: record.state === 'verified',
+					threadUrl: record.verified_thread_url,
+					conversationId: record.conversation_id,
+					platformMessageId: record.platform_message_id,
+					sentAt: record.sent_at,
+					verifiedAt: record.verified_at,
+					lastError: record.last_error
+				};
+				if (wantsJson) printJson(view);
+				else {
+					process.stdout.write(`request: ${view.id}\nstate: ${view.state}\nverified: ${view.verified}\n`);
+					process.stdout.write(`thread url: ${view.threadUrl ?? '(none)'}\n`);
+					process.stdout.write(`conversation id: ${view.conversationId ?? '(none)'}\n`);
+					process.stdout.write(`platform message id: ${view.platformMessageId ?? '(none)'}\n`);
+					if (view.lastError) process.stdout.write(`last error: ${view.lastError}\n`);
+				}
+				return EXIT_CODES.ok;
 			}
 			default:
 				throw new HousingToolsetError('validation_error', `unknown command ${command}\n\n${usage()}`);

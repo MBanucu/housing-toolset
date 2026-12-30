@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { releaseHumanCheck, runBrowserCommands, workerStatus } from "../../src/browser/client.ts";
 import { parseTabList } from "../../src/browser/protocol.ts";
+import { resolveMcpCommand } from "../../src/browser/transport.ts";
 import fs from "node:fs";
 import {
   cleanupSandbox,
@@ -280,4 +281,14 @@ test("release clears cleanup_failed once the stuck tab is gone", async () => {
     await stopWorkerProc(proc);
     cleanupSandbox(sandbox);
   }
+});
+
+test("BROWSERMCP_HOST selects the SSH host and rejects unsafe values", () => {
+  const defaulted = resolveMcpCommand({});
+  assert.equal(defaulted.command, "ssh");
+  assert.ok(defaulted.args.includes("nixos"));
+  const custom = resolveMcpCommand({ BROWSERMCP_HOST: "browser-host.example" });
+  assert.ok(custom.args.includes("browser-host.example"));
+  assert.ok(!custom.args.includes("nixos"));
+  assert.throws(() => resolveMcpCommand({ BROWSERMCP_HOST: "-oProxyCommand=bad" }), /BROWSERMCP_HOST/);
 });
