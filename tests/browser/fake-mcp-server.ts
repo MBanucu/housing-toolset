@@ -86,6 +86,29 @@ function titleFor(url: string): string {
   return `Page ${url}`;
 }
 
+// Optional test-only navigation redirects: FAKE_MCP_REDIRECTS is a JSON array
+// of { from, to, title? }. When `from` matches the requested URL, the tab lands
+// on `to` with the given title (for example a cuba.html challenge page).
+function resolveTarget(url: string): { url: string; title: string } {
+  const raw = process.env.FAKE_MCP_REDIRECTS;
+  if (raw) {
+    try {
+      const rules = JSON.parse(raw);
+      if (Array.isArray(rules)) {
+        for (const rule of rules) {
+          if (rule && typeof rule.from === "string" && typeof rule.to === "string" && (url === rule.from || url.includes(rule.from))) {
+            const title = typeof rule.title === "string" ? rule.title : titleFor(rule.to);
+            return { url: rule.to, title };
+          }
+        }
+      }
+    } catch {
+      // ignore malformed test redirect rules
+    }
+  }
+  return { url, title: titleFor(url) };
+}
+
 let clientName = "unknown";
 let currentTabId: string | null = null;
 
@@ -105,22 +128,24 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
   for (const line of lines) {
     const gotoMatch = /^goto:?\s+(.+)$/i.exec(line);
     if (gotoMatch) {
-      let url = gotoMatch[1].trim();
-      if (SEND_MODE === "captcha_on_listing" && url.includes("/s-anzeige/")) {
-        url = "https://www.kleinanzeigen.de/captcha.html";
+      let requestedUrl = gotoMatch[1].trim();
+      if (SEND_MODE === "captcha_on_listing" && requestedUrl.includes("/s-anzeige/")) {
+        requestedUrl = "https://www.kleinanzeigen.de/captcha.html";
       }
+      const target = resolveTarget(requestedUrl);
+      const url = target.url;
       const state = readState();
       const existing = currentTabId ? state.tabs.find((tab) => tab.id === currentTabId) : undefined;
       if (existing) {
         existing.url = url;
-        existing.title = titleFor(url);
+        existing.title = target.title;
         state.maxOpenTabs = Math.max(state.maxOpenTabs, state.tabs.length);
         writeState(state);
         logEvent("navigate", { clientName, id: existing.id, url });
         outputs.push(`navigated tab ${existing.id} to ${url}`);
       } else {
         const id = nextTabId(state.tabs);
-        state.tabs.push({ id, url, title: titleFor(url), owner: clientName, ownerPid: process.pid, contactOpen: false });
+        state.tabs.push({ id, url, title: target.title, owner: clientName, ownerPid: process.pid, contactOpen: false });
         state.maxOpenTabs = Math.max(state.maxOpenTabs, state.tabs.length);
         writeState(state);
         currentTabId = id;
