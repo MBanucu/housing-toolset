@@ -141,6 +141,26 @@ Tests: `tests/kleinanzeigen/send.test.ts` calls `runGuardedSend` with injected f
 - Fixtures in `fixtures/wg-gesucht/`: `search-karlsruhe.html` (20 cards from the public Karlsruhe search page), `listing-weststadt.html` (listing `14491385`, Moningerstr. 15, 76135 Karlsruhe Weststadt) and `cuba.html` (synthetic challenge page). All are sanitized: no cookies, session ids, CSRF values, tokens, emails or phone numbers.
 - Tests in `tests/wg-gesucht/read.test.ts` are offline: injected fetch for HTTP, fake MCP transport and a temporary state directory for the worker handoff. No real browser, SSH host, network or account is used, and no message is sent.
 
+## WG-Gesucht guarded send (issue 6)
+
+`src/platforms/wg-gesucht/send.ts` implements the guarded send path for WG-Gesucht. It is offline-tested only. **Live sending stays blocked**: the CLI and MCP `send` tools always validate the request and refuse with `send_adapter_unavailable` (exit code 5 in the CLI) without touching the browser worker or the ledger, regardless of environment variables. Only in-process tests inject a fake worker and saved HTML pages. Do not wire the adapter into a live deployment until the real logged-in contact form and messages page are verified, this path is reviewed, and Michael gives the go-ahead.
+
+What the adapter does, in order:
+
+1. Loads the request and checks that it is `approved` with a complete approval binding, a matching `--approval-ref` when given, and a stored message text whose SHA-256 equals the approved hash. Anything else refuses before any browser command.
+2. Checks that the listing URL is an allowlisted WG-Gesucht listing URL and that its id equals the draft listing id.
+3. Re-reads the listing page (saved HTML through the page port in tests) and stops with `pre_send_check_failed` (state `failed`, audit event) when the listing is gone, shows another listing id, is outside the city of Karlsruhe, has another poster name, has no title or has no contact link. A human-check page here stops with `human_check_required`, records a `human_check` audit row and leaves the request `approved` (no browser command).
+4. Checks the login state on the re-read page. A logged-out page or a contact link with `auth_required` stops with `login_required`, records an audit event and leaves the request `approved` (no browser command).
+5. Opens the listing in the worker's one agent tab and reads the visible text. A login wall stops with `login_required`; a human-check page stops with `human_check_required`. No check is solved, bypassed or retried, and the worker keeps the single tab open for Michael.
+6. Takes the approval lock (`approved -> sending`) through the ledger. A duplicate or concurrent `send` fails here with `invalid_transition` before the form is touched.
+7. Sends one worker batch: `goto <listing>`, `click a.wgg-btn-primary[href*="nachricht-senden"]`, `type #message-text <exact JSON-quoted message>`, `click #message-send-button`. The worker closes its tab at the end of each batch, so fill and click share a batch. The adapter never calls `/api/`, `/qs.php`, `/nachricht-senden.html` or any other internal endpoint, never reads CSRF values or cookies, and never logs the message text.
+8. A human-check page or worker error in the send batch is uncertain: the request becomes terminal `sent_unverified` (with a `human_check` audit row for a check page) and never retries.
+9. Opens `https://www.wg-gesucht.de/nachrichten.html` in the worker and checks the messages page HTML for a thread with the same poster, the same ad title, the exact approved message text and a timestamp. Only then it records `sent` (with the message timestamp) and `verified` with the thread URL, conversation id and message id. If the thread or the timestamp is missing, the request becomes terminal `sent_unverified`.
+
+The contact-form selectors (`CONTACT_LINK_SELECTOR`, `MESSAGE_FIELD_SELECTOR`, `SUBMIT_BUTTON_SELECTOR`) and the messages-page parser (`src/platforms/wg-gesucht/messages.ts`) are synthetic: the parser reads `li.message-thread[data-conversation-id][data-thread-url]`, `span.message-thread--poster`, `span.message-thread--ad-title` and `div.message-item[data-message-id][data-direction][data-sent-at]`. The real logged-in markup has not been observed yet and must be checked against a real page before live use.
+
+Tests: `tests/wg-gesucht/send.test.ts` calls `runGuardedSend` with injected fake worker and page ports and synthetic HTML. `tests/wg-gesucht/send-cli.test.ts` checks that the CLI refuses a WG-Gesucht draft even when an offline config file exists in the environment. No test sends a real message or opens a real browser.
+
 ## Safety rules
 
 - Check only listings in the **city of Karlsruhe (Stadtkreis Karlsruhe)** — Michael's Jobcenter is Jobcenter Stadt Karlsruhe. Exclude Pfinztal, Ettlingen, Rheinstetten, Stutensee and other surrounding municipalities; treat an unknown location as needing confirmation.
