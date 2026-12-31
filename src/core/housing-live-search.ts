@@ -33,7 +33,7 @@ import {
 	type AutoSelectResult,
 } from './model-filter-pool.ts';
 import { createProbeAdapter } from './model-probe-adapter.ts';
-import { createLiveTmuxLauncher } from './freebuff-live-session.ts';
+import { createLiveHerdrLauncher, createLiveTmuxLauncher, type LiveSessionBackend } from './freebuff-live-session.ts';
 import {
 	mergeModelFilterDecisions,
 	runLiveModelFilterBatch,
@@ -56,6 +56,8 @@ export interface LiveAutoSearchOptions {
 	minModels?: number;
 	probeTimeoutMs?: number;
 	filterTimeoutMs?: number;
+	backend?: LiveSessionBackend;
+	herdrPath?: string;
 }
 
 export interface DetailResult {
@@ -226,10 +228,12 @@ export async function runLiveHousingAutoSearch(
 	const availableModels = catalog.filter((model) => model.available);
 	const modelNames = new Map(availableModels.map((model) => [model.key, model.name]));
 	const pool = candidateModels(availableModels.map((model) => model.key));
-	const launcher = createLiveTmuxLauncher({
-		modelNames,
-		binaryPath: options.binaryPath,
-	});
+	const launcher = options.backend === 'herdr'
+		? createLiveHerdrLauncher({ modelNames, herdrPath: options.herdrPath })
+		: createLiveTmuxLauncher({
+			modelNames,
+			binaryPath: options.binaryPath,
+		});
 	const probe = createProbeAdapter({
 		launcher,
 		prompt: 'Reply exactly: PROBE_OK',
@@ -308,6 +312,8 @@ export async function runLiveHousingAutoSearch(
 				criteria,
 				models: filterModels,
 				binaryPath: options.binaryPath,
+				backend: options.backend,
+				herdrPath: options.herdrPath,
 				timeoutMs: options.filterTimeoutMs ?? 240000,
 			})
 			: [];
