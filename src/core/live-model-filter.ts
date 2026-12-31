@@ -49,7 +49,8 @@ export interface ModelFilterDecision {
 	listingId: string;
 	passed: boolean;
 	flagged: boolean;
-	reasons: string[];
+	flags: string[];
+	questions: string[];
 	extracted?: Record<string, unknown>;
 }
 
@@ -66,7 +67,8 @@ export interface MergedFilterDecision {
 	listingId: string;
 	passed: boolean;
 	flagged: boolean;
-	reasons: string[];
+	flags: string[];
+	questions: string[];
 	models: string[];
 }
 
@@ -91,13 +93,13 @@ export function buildFilterAgentsMarkdown(criteria: HousingSearchCriteria): stri
 
 You are a read-only housing-listing checker. Do not edit AGENTS.md or any existing file; the only file you create is output.json. Do not contact anyone.
 
-The housing offer input to analyze is in the user prompt. It starts with a generatedAt timestamp and contains one or more Karlsruhe housing candidates; each candidate includes listingId, platform, url, card fields, structured parser fields (offer type, location, size, rooms, WG size, cold rent, operating/heating/other costs, warm rent, deposit, handover fee, availability, poster info, contact-login flag) and the full listing description. Read the full description as well as the structured fields: landlords often put deposit, term, notice period, rent split, furniture/handover costs and restrictions only in the text. Use values from the text when a structured field is unknown, and flag genuine ambiguity instead of guessing. For each candidate, check the listing text, structured fields and card data against these rules:
-- City must be Stadtkreis Karlsruhe (city of Karlsruhe). Surrounding towns such as Pfinztal, Ettlingen, Rheinstetten, Stutensee are not allowed.
-- Room/flat size must be at most ${criteria.maxSizeSqm} m², or flag unknown.
-- Rent: bruttokalt (cold rent + cold operating costs excluding heating) must be at most ${coldCap} EUR; warm rent should be at most about 611 EUR. Flag unknown or ambiguous rent splits for agent review.
-- Student wording: Michael is enrolled at FernUniversität in Hagen (part-time B.Sc. Mathematik) and his studies start in April 2027. Do not reject or flag a student-oriented offer solely because it is addressed to students or is a student WG. Judge student requirements for compatibility with his FernUniversität enrollment and April 2027 start; flag only a real incompatibility (for example, mandatory enrollment at another university such as KIT, required full-time in-person study, or formal student-only eligibility Michael cannot meet).
-- Reject or flag age-restricted, gender-restricted, employment-only offers, minimum contract terms, fixed end dates, "Wohnen auf Zeit", "Zwischenmiete", and subleases/precarious offers.
-- Look for hidden costs, deposit issues, and any restriction that excludes Michael (single person receiving Grundsicherung).${excluded}
+The housing offer input to analyze is in the user prompt. It starts with a generatedAt timestamp and contains one or more Karlsruhe housing candidates; each candidate includes listingId, platform, url, card fields, structured parser fields (offer type, location, size, rooms, WG size, cold rent, operating/heating/other costs, warm rent, deposit, handover fee, availability, poster info, contact-login flag) and the full listing description. Read the full description as well as the structured fields: landlords often put deposit, term, notice period, rent split, furniture/handover costs and restrictions only in the text. Use values from the text when a structured field is unknown. Missing information must not become a disqualifying flag and must not make an offer fail: put every missing or unclear fact into questions as a short, specific question for the next landlord request (for example rent split, deposit, handover fee, exact size, contract term, notice period, availability, heating). Only explicit facts stated in the listing that break a rule belong in flags; flags alone set passed=false and flagged=true. For each candidate, check the listing text, structured fields and card data against these rules:
+- City must be Stadtkreis Karlsruhe (city of Karlsruhe). Surrounding towns such as Pfinztal, Ettlingen, Rheinstetten, Stutensee are not allowed. Flag only a clearly stated outside or non-Karlsruhe location; if the location is missing or unclear, ask a question instead.
+- Room/flat size must be at most ${criteria.maxSizeSqm} m². Flag an explicitly stated larger size; if size is unknown, ask a question instead.
+- Rent: bruttokalt (cold rent + cold operating costs excluding heating) must be at most ${coldCap} EUR; warm rent should be at most about 611 EUR. Flag an explicit known amount over the cap; if the rent split or heating is unknown or ambiguous, ask a question instead.
+- Student wording: Michael is enrolled at FernUniversität in Hagen (part-time B.Sc. Mathematik) and his studies start in April 2027. Do not reject or flag a student-oriented offer solely because it is addressed to students or is a student WG. Judge student requirements for compatibility with his FernUniversität enrollment and April 2027 start; flag only a real explicit incompatibility (for example, mandatory enrollment at another university such as KIT, required full-time in-person study, or formal student-only eligibility Michael cannot meet). If it is unclear whether his enrollment is accepted, ask a question.
+- Reject or flag explicit age-restricted, gender-restricted, employment-only offers, minimum contract terms, fixed end dates, "Wohnen auf Zeit", "Zwischenmiete", and subleases/precarious offers. If term, notice period or minimum term is simply not stated, ask a question; do not flag missing information.
+- Flag explicit mandatory hidden costs or restrictions that exclude Michael (single person receiving Grundsicherung). Optional or unclear costs and missing deposit details go into questions.${excluded}
 
 Write valid JSON ONLY to output.json in the current working directory with this exact shape:
 {
@@ -106,7 +108,8 @@ Write valid JSON ONLY to output.json in the current working directory with this 
       "listingId": "<id>",
       "passed": true or false,
       "flagged": true or false,
-      "reasons": ["short reason", ...],
+      "flags": ["only explicit disqualifying facts; empty when none"],
+      "questions": ["short question to ask the landlord; one per missing fact; empty when none"],
       "extracted": {
         "city": "<text or unknown>",
         "size_sqm": number or null,
@@ -123,7 +126,7 @@ Write valid JSON ONLY to output.json in the current working directory with this 
     }
   ]
 }
-Set passed=false and flagged=true whenever a rule fails, information is ambiguous, or the offer is restricted. Every candidate listingId from the prompt must appear once. After writing output.json, reply with a one-line confirmation.`;
+Set passed=false and flagged=true only when flags is non-empty (explicit disqualifying facts). Missing information belongs in questions and must leave passed=true and flagged=false when there is no explicit disqualifier. Every candidate listingId from the prompt must appear once. After writing output.json, reply with a one-line confirmation.`;
 }
 
 function filterValue(value: string | number | boolean | null | undefined): string {
@@ -190,14 +193,21 @@ function parseDecision(raw: unknown, expectedId: string): ModelFilterDecision {
 	if (typeof value.passed !== 'boolean' || typeof value.flagged !== 'boolean') {
 		throw new Error(`filter output for ${expectedId} lacks boolean passed/flagged`);
 	}
-	if (!Array.isArray(value.reasons) || value.reasons.some((reason) => typeof reason !== 'string')) {
-		throw new Error(`filter output for ${expectedId} has invalid reasons`);
+	if (!Array.isArray(value.flags) || value.flags.some((flag) => typeof flag !== 'string')) {
+		throw new Error(`filter output for ${expectedId} has invalid flags`);
 	}
+	if (!Array.isArray(value.questions) || value.questions.some((question) => typeof question !== 'string')) {
+		throw new Error(`filter output for ${expectedId} has invalid questions`);
+	}
+	const flags = (value.flags as string[]).map((flag) => flag.trim()).filter(Boolean);
+	const questions = (value.questions as string[]).map((question) => question.trim()).filter(Boolean);
+	const passed = value.passed === true && value.flagged === false && flags.length === 0;
 	const decision: ModelFilterDecision = {
 		listingId: expectedId,
-		passed: value.passed,
-		flagged: value.flagged,
-		reasons: value.reasons as string[],
+		passed,
+		flagged: !passed,
+		flags,
+		questions,
 	};
 	if (value.extracted && typeof value.extracted === 'object' && !Array.isArray(value.extracted)) {
 		decision.extracted = value.extracted as Record<string, unknown>;
@@ -253,26 +263,33 @@ export function mergeModelFilterDecisions(
 			model: run.model.key,
 			decision: run.decisions.find((item) => item.listingId === listingId) ?? null,
 		}));
-		const reasons: string[] = [];
+		const flags: string[] = [];
+		const questions: string[] = [];
 		const models: string[] = [];
 		for (const entry of entries) {
 			if (!entry.decision) continue;
 			models.push(entry.model);
-			for (const reason of entry.decision.reasons) {
-				if (!reasons.includes(reason)) reasons.push(reason);
+			for (const flag of entry.decision.flags) {
+				if (!flags.includes(flag)) flags.push(flag);
+			}
+			for (const question of entry.decision.questions) {
+				if (!questions.includes(question)) questions.push(question);
 			}
 		}
 		const complete = enough && entries.every((entry) => entry.decision !== null);
 		const allPass = complete && entries.every((entry) =>
-			entry.decision?.passed === true && entry.decision?.flagged === false,
+			entry.decision?.passed === true &&
+			entry.decision?.flagged === false &&
+			entry.decision?.flags.length === 0,
 		);
-		if (!enough) reasons.unshift(`model filter incomplete: ${goodModels.length}/${minModels} models succeeded`);
-		if (complete && !allPass && reasons.length === 0) reasons.push('at least one model did not pass the listing');
+		if (!enough) flags.unshift(`model filter incomplete: ${goodModels.length}/${minModels} models succeeded`);
+		if (complete && !allPass && flags.length === 0) flags.push('at least one model did not pass the listing');
 		return {
 			listingId,
 			passed: allPass,
 			flagged: !allPass,
-			reasons: [...new Set(reasons)],
+			flags: [...new Set(flags)],
+			questions: [...new Set(questions)],
 			models,
 		};
 	});

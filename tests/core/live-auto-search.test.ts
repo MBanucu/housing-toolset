@@ -48,6 +48,10 @@ test('filter task lives in AGENTS.md and the offer text is the prompt', () => {
 	assert.match(agents, /April 2027/);
 	assert.match(agents, /structured parser fields/);
 	assert.match(agents, /deposit, term, notice period, rent split/);
+	assert.match(agents, /Missing information must not become a disqualifying flag/);
+	assert.match(agents, /"flags":/);
+	assert.match(agents, /"questions":/);
+	assert.ok(!agents.includes('"reasons"'));
 	const prompt = buildHousingFilterPrompt([{
 		listingId: '4008407',
 		platform: 'wg-gesucht',
@@ -193,14 +197,33 @@ test('Kleinanzeigen live li/data-adid markup parses like the fixture', () => {
 
 test('filter output parsing validates every candidate exactly once', () => {
 	const raw = JSON.stringify({ results: [
-		{ listingId: 'a', passed: true, flagged: false, reasons: [] },
-		{ listingId: 'b', passed: false, flagged: true, reasons: ['student-only'] },
+		{
+			listingId: 'a',
+			passed: true,
+			flagged: false,
+			flags: [],
+			questions: ['Wie hoch ist die Kaution?'],
+		},
+		{
+			listingId: 'b',
+			passed: false,
+			flagged: true,
+			flags: ['Minimum contract term'],
+			questions: [],
+		},
 	] });
 	const parsed = parseHousingFilterOutput(raw, ['a', 'b']);
 	assert.equal(parsed.length, 2);
 	assert.equal(parsed[0].passed, true);
+	assert.equal(parsed[0].flagged, false);
+	assert.deepEqual(parsed[0].flags, []);
+	assert.deepEqual(parsed[0].questions, ['Wie hoch ist die Kaution?']);
+	assert.deepEqual(parsed[1].flags, ['Minimum contract term']);
 	assert.throws(() => parseHousingFilterOutput(raw, ['a', 'b', 'c']), /expected 3/);
 	assert.throws(() => parseHousingFilterOutput(raw, ['a', 'a']), /repeats|unexpected/);
+	assert.throws(() => parseHousingFilterOutput(JSON.stringify({ results: [
+		{ listingId: 'a', passed: true, flagged: false },
+	] }), ['a']), /invalid flags/);
 });
 
 test('merged filter requires both models to pass unflagged', () => {
@@ -209,18 +232,54 @@ test('merged filter requires both models to pass unflagged', () => {
 			model: { key: 'm-02244092cb', name: 'Glyph Cluster' },
 			ok: true,
 			decisions: [
-				{ listingId: 'a', passed: true, flagged: false, reasons: [] },
-				{ listingId: 'b', passed: true, flagged: true, reasons: ['rent unclear'] },
-				{ listingId: 'c', passed: false, flagged: true, reasons: ['student-only'] },
+				{
+					listingId: 'a',
+					passed: true,
+					flagged: false,
+					flags: [],
+					questions: ['Wann ist der Einzug möglich?'],
+				},
+				{
+					listingId: 'b',
+					passed: true,
+					flagged: true,
+					flags: ['rent unclear'],
+					questions: [],
+				},
+				{
+					listingId: 'c',
+					passed: false,
+					flagged: true,
+					flags: ['student-only'],
+					questions: [],
+				},
 			],
 		},
 		{
 			model: { key: 'm-52d8f320d5', name: 'Flint 1.1' },
 			ok: true,
 			decisions: [
-				{ listingId: 'a', passed: true, flagged: false, reasons: [] },
-				{ listingId: 'b', passed: true, flagged: false, reasons: [] },
-				{ listingId: 'c', passed: false, flagged: true, reasons: ['student-only'] },
+				{
+					listingId: 'a',
+					passed: true,
+					flagged: false,
+					flags: [],
+					questions: ['Wie hoch ist die Kaution?'],
+				},
+				{
+					listingId: 'b',
+					passed: true,
+					flagged: false,
+					flags: [],
+					questions: [],
+				},
+				{
+					listingId: 'c',
+					passed: false,
+					flagged: true,
+					flags: ['student-only'],
+					questions: [],
+				},
 			],
 		},
 	];
@@ -231,6 +290,12 @@ test('merged filter requires both models to pass unflagged', () => {
 		['b', false, true],
 		['c', false, true],
 	]);
+	assert.deepEqual(merged.decisions[0].flags, []);
+	assert.deepEqual(merged.decisions[0].questions, [
+		'Wann ist der Einzug möglich?',
+		'Wie hoch ist die Kaution?',
+	]);
+	assert.deepEqual(merged.decisions[1].flags, ['rent unclear']);
 	assert.deepEqual(merged.decisions[2].models, ['m-02244092cb', 'm-52d8f320d5']);
 	const incomplete = mergeModelFilterDecisions(['a'], [runs[0]], 2);
 	assert.equal(incomplete.enough, false);
