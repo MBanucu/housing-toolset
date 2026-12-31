@@ -120,7 +120,7 @@ test('readPage creates a background target, sets viewport, navigates, evaluates,
 
   // Verify the sequence of calls
   const methods = cdp.calls.map((c) => c.method);
-  assert.deepEqual(methods, ['createTarget', 'setViewport', 'navigate', 'evaluate', 'evaluate', 'evaluate', 'closeTarget']);
+  assert.deepEqual(methods, ['createTarget', 'setViewport', 'navigate', 'evaluate', 'evaluate', 'evaluate', 'evaluate', 'closeTarget']);
 
   // Verify background target
   assert.equal(cdp.calls[0].args[1], true);
