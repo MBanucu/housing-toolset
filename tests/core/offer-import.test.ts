@@ -76,7 +76,7 @@ test('WG-Gesucht listing URL maps to the Mietangebot form with a reversible hash
 	assert.equal(result.form.term, 'unbefristet');
 
 	// Empty fields stay empty and are reported; found fields are not listed.
-	for (const field of ['landlordAddress', 'landlordPhone', 'landlordEmail', 'rooms', 'heating', 'depositInstallments', 'noticePeriod']) {
+	for (const field of ['landlordAddress', 'landlordPhone', 'landlordEmail', 'rooms', 'yearBuilt', 'heating', 'heatingType', 'hotWater', 'heatingPayment', 'parkingCost', 'furnitureCost', 'stepRent', 'depositInstallments', 'noticePeriod']) {
 		assert.equal(result.form[field as keyof typeof result.form], '', `${field} must stay empty`);
 		assert.ok(result.missingFields.includes(field), `${field} must be reported missing`);
 	}
@@ -116,7 +116,7 @@ test('Kleinanzeigen listing URL maps to the Mietangebot form with a reversible h
 	assert.match(result.form.notes ?? '', /Möbliertes WG-Zimmer/);
 
 	// Missing fields are explicit: no guessed property type, size, rooms, heating or term.
-	for (const field of ['landlordAddress', 'landlordPhone', 'landlordEmail', 'propertyType', 'livingArea', 'rooms', 'heating', 'depositInstallments', 'term', 'noticePeriod']) {
+	for (const field of ['landlordAddress', 'landlordPhone', 'landlordEmail', 'propertyType', 'livingArea', 'rooms', 'yearBuilt', 'heating', 'heatingType', 'hotWater', 'heatingPayment', 'parkingCost', 'furnitureCost', 'stepRent', 'depositInstallments', 'term', 'noticePeriod']) {
 		assert.ok(result.missingFields.includes(field), `${field} must be reported missing`);
 	}
 	for (const field of ['landlordName', 'propertyAddress', 'coldRent', 'coldOperating', 'warmRent', 'deposit', 'startDate', 'tenantName']) {
