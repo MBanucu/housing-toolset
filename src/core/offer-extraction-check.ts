@@ -145,6 +145,10 @@ export function checkOfferExtraction(raw: unknown): OfferExtractionCheckResult {
 	const cleared: OfferExtractionClearedField[] = [];
 
 	for (const field of OFFER_FORM_FIELDS) {
+		if (field === 'flatRate') {
+			form.flatRate = rawForm[field] === true || rawForm[field] === 'true';
+			continue;
+		}
 		const before = rawForm[field];
 		const normalized = normalizeOfferFieldValue(before);
 		if (typeof before === 'string' && before.trim() !== '' && normalized === '') {
@@ -166,6 +170,7 @@ export function checkOfferExtraction(raw: unknown): OfferExtractionCheckResult {
 
 	const evidence: Record<string, string> = {};
 	for (const field of OFFER_FORM_FIELDS) {
+		if (field === 'flatRate') continue;
 		if (form[field] === '') continue;
 		const quote = normalizeOfferFieldValue(rawEvidence[field]);
 		if (quote !== '') evidence[field] = quote;
