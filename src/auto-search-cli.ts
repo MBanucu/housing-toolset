@@ -3,16 +3,20 @@
 //
 // Usage:
 //   node src/auto-search-cli.ts [--json] [--out report.json]
-//     [--binary <freebuff-binary>] [--min-models 2]
-//     [--probe-timeout-ms 60000] [--filter-timeout-ms 240000]
+//     [--binary <freebuff-binary>] [--backend tmux|herdr] [--herdr-path <path>]
+//     [--min-models 2] [--probe-timeout-ms 60000]
+//     [--filter-timeout-ms 240000]
 
 import { writeFileSync } from 'node:fs';
 import { runLiveHousingAutoSearch } from './core/housing-live-search.ts';
+import type { LiveSessionBackend } from './core/freebuff-live-session.ts';
 
 function parseArgs(argv: string[]): {
 	json: boolean;
 	out: string | null;
 	binaryPath?: string;
+	backend?: LiveSessionBackend;
+	herdrPath?: string;
 	minModels?: number;
 	probeTimeoutMs?: number;
 	filterTimeoutMs?: number;
@@ -23,11 +27,17 @@ function parseArgs(argv: string[]): {
 		if (arg === '--json') options.json = true;
 		else if (arg === '--out') options.out = argv[++i] ?? null;
 		else if (arg === '--binary') options.binaryPath = argv[++i];
+		else if (arg === '--backend') {
+			const value = argv[++i];
+			if (value !== 'tmux' && value !== 'herdr') throw new Error(`unknown backend: ${value ?? ''}`);
+			options.backend = value;
+		}
+		else if (arg === '--herdr-path') options.herdrPath = argv[++i];
 		else if (arg === '--min-models') options.minModels = Number(argv[++i]);
 		else if (arg === '--probe-timeout-ms') options.probeTimeoutMs = Number(argv[++i]);
 		else if (arg === '--filter-timeout-ms') options.filterTimeoutMs = Number(argv[++i]);
 		else if (arg === '--help' || arg === '-h') {
-			console.log('Usage: node src/auto-search-cli.ts [--json] [--out report.json] [--binary <path>]');
+			console.log('Usage: node src/auto-search-cli.ts [--json] [--out report.json] [--binary <path>] [--backend tmux|herdr] [--herdr-path <path>]');
 			process.exit(0);
 		} else {
 			throw new Error(`unknown argument: ${arg}`);
@@ -39,6 +49,8 @@ function parseArgs(argv: string[]): {
 const options = parseArgs(process.argv.slice(2));
 const report = await runLiveHousingAutoSearch({
 	binaryPath: options.binaryPath,
+	backend: options.backend,
+	herdrPath: options.herdrPath,
 	minModels: options.minModels,
 	probeTimeoutMs: options.probeTimeoutMs,
 	filterTimeoutMs: options.filterTimeoutMs,

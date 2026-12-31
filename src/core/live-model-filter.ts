@@ -6,7 +6,7 @@
 // without flags; otherwise it is flagged for manual/agent review.
 
 import type { HousingSearchCriteria } from './housing-search.ts';
-import { FreebuffLiveSession } from './freebuff-live-session.ts';
+import { FreebuffLiveSession, type LiveSessionBackend } from './freebuff-live-session.ts';
 
 export interface FilterStructuredFields {
 	listingOfferType?: string | null;
@@ -310,6 +310,8 @@ export interface RunLiveFilterOptions {
 	baseDir?: string;
 	timeoutMs?: number;
 	prompt?: string;
+	backend?: LiveSessionBackend;
+	herdrPath?: string;
 }
 
 function usagePolicyMessage(pane: string): string | null {
@@ -337,6 +339,8 @@ export async function runLiveModelFilterBatch(
 				modelArg: model.name,
 				baseDir: options.baseDir,
 				binaryPath: options.binaryPath,
+				backend: options.backend,
+				herdrPath: options.herdrPath,
 				initialFiles: {
 					[FILTER_AGENTS_FILE]: agents,
 				},
