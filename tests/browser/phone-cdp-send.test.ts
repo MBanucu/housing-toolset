@@ -140,8 +140,9 @@ test('PhoneCdpSendWorker translates click command', async () => {
     'click "#contact-btn"',
   ], {});
   assert.equal(result.ok, true);
-  const clickCalls = cdp.calls.filter((c: any) => c.method === 'click');
-  assert.equal(clickCalls.length, 1);
+  // Worker now uses JS click (el.click()) via evaluate instead of mouse events.
+  const jsClickCalls = cdp.calls.filter((c: any) => c.method === 'evaluate' && c.args[1].includes('el.click()') && c.args[1].includes('#contact-btn'));
+  assert.equal(jsClickCalls.length, 1);
 });
 
 test('PhoneCdpSendWorker translates fill command', async () => {
