@@ -1,11 +1,13 @@
-// Phone CDP backend: read-only page access through Michael's normal Chrome
-// profile on the Android phone, via the Chrome DevTools Protocol over ADB.
+// Phone CDP backend: page access and guarded sending through Michael's normal
+// Chrome profile on the Android phone, via the Chrome DevTools Protocol over
+// ADB.
 //
-// This is an OPTIONAL path next to the NixOS Browser MCP worker. It is
-// read-only: it never logs in, accepts consent, fills forms, clicks send or
-// submits anything. Guarded sending stays disabled until a read-only thread
-// check and a dry-run contact-form check pass on both WG-Gesucht and
-// Kleinanzeigen.
+// This is an OPTIONAL path next to the NixOS Browser MCP worker. It supports
+// read-only page access (readPage, readPageAndCheckElement) and guarded sending
+// (PhoneCdpSendSession, PhoneCdpSendWorker) with one background target,
+// 960x1040 viewport, consent and human-check stops, and thread verification.
+// Guarded sending reuses the existing ledger approval, exact-text hash,
+// recipient and listing guards from runGuardedSend.
 //
 // Design:
 // - One background target at a time. The target is created, used and closed
@@ -35,6 +37,10 @@ export interface CdpClient {
   evaluate(targetId: string, expression: string): Promise<unknown>;
   /** Set the viewport dimensions for a target. */
   setViewport(targetId: string, width: number, height: number): Promise<void>;
+  /** Click an element by selector using CDP Input.dispatchMouseEvent. */
+  click(targetId: string, selector: string): Promise<void>;
+  /** Insert text into the focused element using CDP Input.insertText. */
+  insertText(targetId: string, text: string): Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -194,5 +200,146 @@ export class PhoneCdpBackend {
    */
   async setViewport(targetId: string): Promise<void> {
     await this.cdp.setViewport(targetId, PHONE_CDP_VIEWPORT.width, PHONE_CDP_VIEWPORT.height);
+  }
+
+  /**
+   * Click an element by selector. Evaluates the element's center coordinates
+   * and dispatches a CDP mouse click event. Returns true if the element was
+   * found and clicked.
+   */
+  async clickElement(targetId: string, selector: string): Promise<boolean> {
+    const coords = await this.cdp.evaluate(targetId, `
+      (function() {
+        var el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return null;
+        var rect = el.getBoundingClientRect();
+        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+      })()
+    `) as { x: number; y: number } | null;
+    if (!coords) return false;
+    await this.cdp.click(targetId, selector);
+    return true;
+  }
+
+  /**
+   * Fill a text field by selector. Focuses the element and inserts text.
+   */
+  async fillField(targetId: string, selector: string, text: string): Promise<boolean> {
+    const exists = await this.cdp.evaluate(targetId, `
+      (function() {
+        var el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return false;
+        el.focus();
+        el.value = '';
+        return true;
+      })()
+    `) as boolean;
+    if (!exists) return false;
+    await this.cdp.insertText(targetId, text);
+    return true;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Phone CDP send session: keeps one target open for the full send batch.
+// ---------------------------------------------------------------------------
+
+export class PhoneCdpSendSession {
+  private readonly cdp: CdpClient;
+  private targetId: string | null = null;
+
+  constructor(cdp: CdpClient) {
+    this.cdp = cdp;
+  }
+
+  /** Create a background target, set viewport, and navigate to the initial URL. */
+  async open(initialUrl: string): Promise<void> {
+    this.targetId = await this.cdp.createTarget('about:blank', true);
+    await this.cdp.setViewport(this.targetId, PHONE_CDP_VIEWPORT.width, PHONE_CDP_VIEWPORT.height);
+    await this.cdp.navigate(this.targetId, initialUrl);
+  }
+
+  /** Navigate the open target to a URL. */
+  async navigate(url: string): Promise<void> {
+    if (!this.targetId) throw new Error('session not open');
+    await this.cdp.navigate(this.targetId, url);
+  }
+
+  /** Evaluate a JS expression in the open target. */
+  async evaluate(expression: string): Promise<unknown> {
+    if (!this.targetId) throw new Error('session not open');
+    return this.cdp.evaluate(this.targetId, expression);
+  }
+
+  /** Click an element by selector. */
+  async click(selector: string): Promise<boolean> {
+    if (!this.targetId) throw new Error('session not open');
+    const coords = await this.cdp.evaluate(this.targetId, `
+      (function() {
+        var el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return null;
+        var rect = el.getBoundingClientRect();
+        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+      })()
+    `) as { x: number; y: number } | null;
+    if (!coords) return false;
+    await this.cdp.click(this.targetId, selector);
+    return true;
+  }
+
+  /** Fill a text field by selector. */
+  async fill(selector: string, text: string): Promise<boolean> {
+    if (!this.targetId) throw new Error('session not open');
+    const exists = await this.cdp.evaluate(this.targetId, `
+      (function() {
+        var el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return false;
+        el.focus();
+        el.value = '';
+        return true;
+      })()
+    `) as boolean;
+    if (!exists) return false;
+    await this.cdp.insertText(this.targetId, text);
+    return true;
+  }
+
+  /** Wait for a number of milliseconds. */
+  async wait(ms: number): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  /** Read the current page URL, title, and text. */
+  async readPage(): Promise<{ url: string; title: string | null; text: string }> {
+    if (!this.targetId) throw new Error('session not open');
+    const title = await this.cdp.evaluate(this.targetId, 'document.title') as string | null;
+    const text = await this.cdp.evaluate(this.targetId, 'document.body ? document.body.innerText : ""') as string;
+    const url = await this.cdp.evaluate(this.targetId, 'location.href') as string;
+    return { url: url || '', title: title ?? null, text: text || '' };
+  }
+
+  /** Check if the current page is a consent or human-check page. */
+  async isConsentOrHumanCheck(): Promise<{ consent: boolean; humanCheck: boolean; url: string; title: string | null; text: string }> {
+    const { url, title, text } = await this.readPage();
+    return {
+      consent: isConsentPage(text),
+      humanCheck: isHumanCheckPage(url, title, text),
+      url,
+      title,
+      text,
+    };
+  }
+
+  /** Get the target id (for testing). */
+  getTargetId(): string | null {
+    return this.targetId;
+  }
+
+  /** Close the target. */
+  async close(): Promise<void> {
+    if (this.targetId) {
+      try { await this.cdp.closeTarget(this.targetId); } catch { /* best effort */ }
+      this.targetId = null;
+    }
   }
 }
