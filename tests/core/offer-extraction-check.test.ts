@@ -121,6 +121,15 @@ test('flatRate is preserved from the extracted form and not reported as missing'
 	assert.deepEqual(missingOfferFields(result.form), result.missingFields);
 });
 
+test('checkOfferExtraction defaults an absent flatRate to false', () => {
+	const raw = formWith({});
+	delete (raw.form as Record<string, unknown>).flatRate;
+	const result = checkOfferExtraction(raw);
+	assert.equal(result.form.flatRate, false, 'an absent flatRate must default to false');
+	assert.equal(Object.hasOwn(result.form, 'flatRate'), true);
+	assert.equal(result.missingFields.includes('flatRate'), false, 'flatRate must not be a missing field');
+});
+
 test('kept explicit term and explicit term evidence survive the check', () => {
 	const raw = formWith({ term: 'befristet' });
 	raw.evidence = { term: 'Befristet bis Juli 2027' };
