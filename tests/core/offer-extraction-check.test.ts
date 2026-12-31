@@ -84,6 +84,7 @@ function formWith(overrides: Record<string, unknown>): Record<string, unknown> {
 			noticePeriod: '',
 			tenantName: 'Michael Banucu',
 			notes: '1 Zimmer in 4er WG',
+			flatRate: false,
 			...overrides,
 		},
 		evidence: {},
@@ -110,6 +111,14 @@ test('captured weak-model output: literal "n.a." and fixed-end term are cleared,
 		result.cleared.map((entry) => `${entry.field}:${entry.reason}`),
 		['coldOperating:literal_empty_marker', 'term:term_without_explicit_evidence'],
 	);
+});
+
+test('flatRate is preserved from the extracted form and not reported as missing', () => {
+	const raw = formWith({ flatRate: true });
+	const result = checkOfferExtraction(raw);
+	assert.equal(result.form.flatRate, true);
+	assert.equal(result.missingFields.includes('flatRate'), false, 'flatRate must not be a missing field');
+	assert.deepEqual(missingOfferFields(result.form), result.missingFields);
 });
 
 test('kept explicit term and explicit term evidence survive the check', () => {
@@ -163,9 +172,13 @@ test('shape validation rejects output without a form object', () => {
 test('sanitized form round-trips through the generator schema keys', () => {
 	const result = checkOfferExtraction(weakModelOutput);
 	const keys = Object.keys(result.form) as Array<keyof OfferForm>;
-	assert.equal(keys.length, 26);
+	assert.equal(keys.length, 27);
 	assert.deepEqual([...keys].sort(), [...new Set(keys)].sort());
 	for (const key of keys) {
-		assert.equal(typeof result.form[key], 'string', `${key} must be a string`);
+		if (key === 'flatRate') {
+			assert.equal(typeof result.form[key], 'boolean', `${key} must be a boolean`);
+		} else {
+			assert.equal(typeof result.form[key], 'string', `${key} must be a string`);
+		}
 	}
 });

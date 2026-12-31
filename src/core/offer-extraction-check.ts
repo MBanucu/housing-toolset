@@ -40,6 +40,7 @@ export const EMPTY_OFFER_FORM: OfferForm = {
 	noticePeriod: '',
 	tenantName: '',
 	notes: '',
+	flatRate: false,
 };
 
 export const OFFER_FORM_FIELDS = Object.keys(EMPTY_OFFER_FORM) as Array<keyof OfferForm>;
