@@ -48,6 +48,7 @@ export interface OfferForm {
 	noticePeriod: string;
 	tenantName: string;
 	notes: string;
+	flatRate: boolean;
 }
 
 export interface OfferImportResult {
@@ -138,6 +139,7 @@ export function decodeOfferHash(hash: string): OfferForm {
 		noticePeriod: parsed.noticePeriod || '',
 		tenantName: parsed.tenantName || '',
 		notes: parsed.notes || '',
+		flatRate: parsed.flatRate === true,
 	};
 }
 
@@ -151,7 +153,9 @@ export function buildOfferLink(form: OfferForm, lang: OfferLang = 'de'): string 
 
 /** Form keys that are still empty and must be filled by the user. */
 export function missingOfferFields(form: OfferForm): string[] {
-	return (Object.keys(form) as Array<keyof OfferForm>).filter((key) => (form[key] ?? '').trim() === '');
+	return (Object.keys(form) as Array<keyof OfferForm>)
+		.filter((key) => key !== 'flatRate')
+		.filter((key) => (form[key] ?? '').trim() === '');
 }
 
 function text(value: string | number | null | undefined): string {
@@ -204,6 +208,7 @@ export function offerFormFromWgGesucht(listing: WgGesuchtListing): OfferForm {
 		term: termFromText(listing.title, listing.description),
 		noticePeriod: '',
 		tenantName: DEFAULT_TENANT_NAME,
+		flatRate: false,
 		notes: notesFrom([
 			listing.title,
 			listing.availableUntil ? `Frei bis: ${listing.availableUntil}` : '',
@@ -245,6 +250,7 @@ export function offerFormFromKleinanzeigen(listing: KleinanzeigenListing): Offer
 		term: termFromText(listing.title, listing.description),
 		noticePeriod: '',
 		tenantName: DEFAULT_TENANT_NAME,
+		flatRate: false,
 		notes: notesFrom([listing.title, (listing.description ?? '').slice(0, 600)]),
 	};
 }
