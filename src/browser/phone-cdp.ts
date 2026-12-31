@@ -41,18 +41,18 @@ export interface CdpClient {
 // Result types
 // ---------------------------------------------------------------------------
 
-export type PhoneCdpReadResult =
-  | { type: 'page'; url: string; title: string | null; text: string; targetId: string }
-  | { type: 'consent_required'; url: string; title: string | null; targetId: string; markers: string[] }
-  | { type: 'human_check_required'; url: string; title: string | null; targetId: string; markers: string[] }
-  | { type: 'error'; code: string; message: string; targetId: string | null };
-
 export type ElementCheck = {
   exists: boolean;
   /** True when the element has non-zero width and height (bounding rect). */
   hasSize: boolean;
   text: string | null;
 };
+
+export type PhoneCdpReadResult =
+  | { type: 'page'; url: string; title: string | null; text: string; targetId: string; elementCheck?: ElementCheck }
+  | { type: 'consent_required'; url: string; title: string | null; targetId: string; markers: string[] }
+  | { type: 'human_check_required'; url: string; title: string | null; targetId: string; markers: string[] }
+  | { type: 'error'; code: string; message: string; targetId: string | null };
 
 export type LoginState = 'logged_in' | 'logged_out' | 'unknown';
 
@@ -65,8 +65,6 @@ export const PHONE_CDP_VIEWPORT = { width: 960, height: 1040 } as const;
 const CONSENT_MARKERS = [
   'WG-Gesucht needs your consent',
   'Accept all',
-  'Accept All',
-  'cookie',
 ] as const;
 
 // ---------------------------------------------------------------------------
@@ -93,8 +91,12 @@ export function detectLoginState(
   if (!text) return 'unknown';
   const lower = text.toLowerCase();
   if (platform === 'wg-gesucht') {
-    if (lower.includes('anmelden') || lower.includes('einloggen')) return 'logged_out';
+    // A logged-in page shows 'Mein WG-Gesucht' or 'Abmelden'. A stray
+    // 'Anmelden' mention in a registration promo or footer does not make a
+    // logged-in page look logged out, so require the absence of the logged-in
+    // markers before classifying as logged_out.
     if (lower.includes('mein wg-gesucht') || lower.includes('abmelden')) return 'logged_in';
+    if (lower.includes('anmelden') || lower.includes('einloggen')) return 'logged_out';
     // Recipient name present means logged in (contact box shows real name).
     return 'unknown';
   }
@@ -122,7 +124,7 @@ export class PhoneCdpBackend {
    * Returns a consent_required or human_check_required result instead of
    * solving or bypassing those pages.
    */
-  async readPage(url: string): Promise<PhoneCdpReadResult> {
+  async readPage(url: string, elementSelector?: string): Promise<PhoneCdpReadResult> {
     let targetId: string | null = null;
     try {
       targetId = await this.cdp.createTarget('about:blank', true);
@@ -147,7 +149,11 @@ export class PhoneCdpBackend {
         return { type: 'human_check_required', url: pageUrl || url, title: title ?? null, targetId, markers };
       }
 
-      return { type: 'page', url: pageUrl || url, title: title ?? null, text: text || '', targetId };
+      let elementCheck: ElementCheck | undefined;
+      if (elementSelector && targetId) {
+        elementCheck = await this.checkElement(targetId, elementSelector);
+      }
+      return { type: 'page', url: pageUrl || url, title: title ?? null, text: text || '', targetId, elementCheck };
     } catch (error: any) {
       return { type: 'error', code: 'tool_error', message: String(error?.message ?? error), targetId };
     } finally {
@@ -161,6 +167,14 @@ export class PhoneCdpBackend {
    * Check whether an element exists and has non-zero size, using existence
    * and bounding-rect checks (not offsetParent, which is null on hidden tabs).
    */
+  /**
+   * Combined read-and-check: reads a page and checks an element selector on
+   * the same target before it is closed. Keeps the target alive until cleanup.
+   */
+  async readPageAndCheckElement(url: string, selector: string): Promise<PhoneCdpReadResult> {
+    return this.readPage(url, selector);
+  }
+
   async checkElement(targetId: string, selector: string): Promise<ElementCheck> {
     const result = await this.cdp.evaluate(targetId, `
       (function() {

@@ -255,3 +255,54 @@ test('PHONE_CDP_VIEWPORT is 960x1040', () => {
   assert.equal(PHONE_CDP_VIEWPORT.width, 960);
   assert.equal(PHONE_CDP_VIEWPORT.height, 1040);
 });
+
+// ---------------------------------------------------------------------------
+// Combined read + element check
+// ---------------------------------------------------------------------------
+
+test('readPage with elementSelector checks element before closing target', async () => {
+  const cdp = makeFakeCdp({
+    evaluate: async (id: string, expr: string) => {
+      if (expr === 'document.title') return 'Listing Page';
+      if (expr.includes('document.body ? document.body.innerText')) return 'Normal listing text';
+      if (expr === 'location.href') return 'https://www.wg-gesucht.de/listing.html';
+      if (expr.includes('document.querySelector')) return { exists: true, hasSize: true, text: 'Nachricht senden' };
+      return null;
+    },
+  });
+  const backend = new PhoneCdpBackend(cdp as any);
+  const result = await backend.readPage('https://www.wg-gesucht.de/listing.html', '#contact-btn');
+
+  assert.equal(result.type, 'page');
+  if (result.type === 'page') {
+    assert.ok(result.elementCheck);
+    assert.equal(result.elementCheck!.exists, true);
+    assert.equal(result.elementCheck!.hasSize, true);
+    assert.equal(result.elementCheck!.text, 'Nachricht senden');
+  }
+
+  // Target must still be closed after the combined operation
+  const closeCalls = cdp.calls.filter((c) => c.method === 'closeTarget');
+  assert.equal(closeCalls.length, 1);
+});
+
+test('readPageAndCheckElement delegates to readPage with selector', async () => {
+  const cdp = makeFakeCdp({
+    evaluate: async (id: string, expr: string) => {
+      if (expr === 'document.title') return 'Listing Page';
+      if (expr.includes('document.body ? document.body.innerText')) return 'Normal listing text';
+      if (expr === 'location.href') return 'https://www.wg-gesucht.de/listing.html';
+      if (expr.includes('document.querySelector')) return { exists: true, hasSize: false, text: 'Hidden button' };
+      return null;
+    },
+  });
+  const backend = new PhoneCdpBackend(cdp as any);
+  const result = await backend.readPageAndCheckElement('https://www.wg-gesucht.de/listing.html', '#hidden-btn');
+
+  assert.equal(result.type, 'page');
+  if (result.type === 'page') {
+    assert.ok(result.elementCheck);
+    assert.equal(result.elementCheck!.exists, true);
+    assert.equal(result.elementCheck!.hasSize, false);
+  }
+});
