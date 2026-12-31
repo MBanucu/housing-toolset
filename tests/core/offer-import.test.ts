@@ -8,15 +8,18 @@ import { test } from 'node:test';
 import {
 	MIETANGEBOT_ORIGIN,
 	MIETANGEBOT_PATH,
+	base64urlEncode,
 	buildOfferHash,
 	buildOfferLink,
 	decodeOfferHash,
 	importOfferFromUrl,
 	missingOfferFields,
+	offerFormFromKleinanzeigen,
 	offerFormFromWgGesucht,
 	resolveOfferListingUrl,
 } from '../../src/core/offer-import.ts';
 import type { OfferFetchLike } from '../../src/core/offer-import.ts';
+import type { ListingPageResult as KleinanzeigenListing } from '../../src/platforms/kleinanzeigen/types.ts';
 import type { ListingPageResult as WgGesuchtListing } from '../../src/platforms/wg-gesucht/types.ts';
 
 const repoDir = join(import.meta.dirname, '..', '..');
@@ -71,6 +74,8 @@ test('WG-Gesucht listing URL maps to the Mietangebot form with a reversible hash
 	assert.equal(result.form.deposit, '0');
 	assert.equal(result.form.startDate, '01.02.2027');
 	assert.equal(result.form.tenantName, 'Michael Banucu');
+	assert.equal(result.form.flatRate, false, 'flatRate must default to false');
+	assert.equal(result.missingFields.includes('flatRate'), false, 'flatRate must not be reported missing');
 	assert.match(result.form.notes ?? '', /12 m2/);
 	// The listing description says "ab dem 01.02.2027 unbefristet vermietet".
 	assert.equal(result.form.term, 'unbefristet');
@@ -113,6 +118,8 @@ test('Kleinanzeigen listing URL maps to the Mietangebot form with a reversible h
 	assert.equal(result.form.startDate, 'sofort');
 	assert.equal(result.form.term, '');
 	assert.equal(result.form.tenantName, 'Michael Banucu');
+	assert.equal(result.form.flatRate, false, 'flatRate must default to false');
+	assert.equal(result.missingFields.includes('flatRate'), false, 'flatRate must not be reported missing');
 	assert.match(result.form.notes ?? '', /Möbliertes WG-Zimmer/);
 
 	// Missing fields are explicit: no guessed property type, size, rooms, heating or term.
@@ -151,6 +158,78 @@ test('term comes only from explicit listing text and never defaults', () => {
 		'',
 		'conflicting statements must not guess a term',
 	);
+});
+
+test('both importers default flatRate to false', () => {
+	const wgListing = {
+		title: 'Zimmer',
+		description: '',
+		location: null,
+		sizeSqm: null,
+		offerType: 'unknown',
+		totalRentEur: null,
+		rentEur: null,
+		sideCostsEur: null,
+		otherCostsEur: null,
+		depositEur: null,
+		availableFrom: null,
+		availableUntil: null,
+		posterName: null,
+	} as unknown as WgGesuchtListing;
+	const kaListing = {
+		title: 'Zimmer',
+		description: '',
+		posterName: null,
+		location: null,
+		sizeSqm: null,
+		rooms: null,
+		coldRentEur: null,
+		operatingCostsEur: null,
+		heatingCostsEur: null,
+		warmRentEur: null,
+		depositEur: null,
+		availableFrom: null,
+	} as unknown as KleinanzeigenListing;
+	assert.equal(offerFormFromWgGesucht(wgListing).flatRate, false, 'WG-Gesucht importer must default flatRate to false');
+	assert.equal(offerFormFromKleinanzeigen(kaListing).flatRate, false, 'Kleinanzeigen importer must default flatRate to false');
+});
+
+test('an old offer hash without flatRate decodes flatRate to false', () => {
+	const legacyPayload = {
+		landlordName: 'S.B',
+		propertyAddress: 'Baden-Württemberg - Karlsruhe',
+		coldRent: '500',
+		warmRent: '550',
+		tenantName: 'Michael Banucu',
+		notes: 'Möbliertes WG-Zimmer',
+	};
+	const legacyHash = base64urlEncode(JSON.stringify(legacyPayload));
+	const decoded = decodeOfferHash(legacyHash);
+	assert.equal(decoded.flatRate, false, 'an absent flatRate must decode to false');
+	assert.equal(Object.hasOwn(decoded, 'flatRate'), true);
+	assert.equal(decoded.landlordName, 'S.B');
+	assert.equal(decoded.propertyAddress, 'Baden-Württemberg - Karlsruhe');
+	assert.equal(decoded.coldRent, '500');
+	assert.equal(decoded.warmRent, '550');
+	assert.equal(decoded.tenantName, 'Michael Banucu');
+	assert.equal(decoded.notes, 'Möbliertes WG-Zimmer');
+	assert.deepEqual(missingOfferFields(decoded), missingOfferFields({ ...decoded, flatRate: false }));
+});
+
+test('flatRate true round-trips through buildOfferHash, buildOfferLink and decodeOfferHash', async () => {
+	const { fetchImpl } = fixtureFetch(kaListingHtml, KA_LISTING_URL);
+	const imported = await importOfferFromUrl(KA_LISTING_URL, { fetchImpl });
+	const flatRateForm = { ...imported.form, flatRate: true };
+	const hash = buildOfferHash(flatRateForm);
+	assert.notEqual(hash, imported.hash, 'flatRate must change the hash');
+	const decoded = decodeOfferHash(hash);
+	assert.equal(decoded.flatRate, true);
+	assert.deepEqual(decoded, flatRateForm);
+	const link = buildOfferLink(flatRateForm, 'en');
+	assert.equal(link, `${MIETANGEBOT_ORIGIN}${MIETANGEBOT_PATH}?lang=en#offer=${hash}`);
+	const linkHash = link.split('#offer=')[1];
+	assert.equal(linkHash, hash);
+	assert.equal(decodeOfferHash(linkHash).flatRate, true);
 });
 
 test('non-allowlisted URLs are rejected before any fetch', async () => {
