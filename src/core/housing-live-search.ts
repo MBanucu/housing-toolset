@@ -33,16 +33,21 @@ import {
 	type AutoSelectResult,
 } from './model-filter-pool.ts';
 import { createProbeAdapter } from './model-probe-adapter.ts';
-import { createLiveHerdrLauncher, createLiveTmuxLauncher, type LiveSessionBackend } from './freebuff-live-session.ts';
 import {
-	mergeModelFilterDecisions,
-	runLiveModelFilterBatch,
+	createLiveHerdrLauncher,
+	createLiveTmuxLauncher,
+	FreebuffLiveSession,
+	runCommand,
+	type LiveSessionBackend,
+} from './freebuff-live-session.ts';
+import {
 	type FilterCandidate,
 	type FilterStructuredFields,
-	type FilterModel,
 	type MergedFilterDecision,
 	type ModelFilterRunResult,
 } from './live-model-filter.ts';
+import { runModelFilterQueue } from './model-filter-coordinator.ts';
+import { closeStaleHerdrFilterWorkspaces } from './model-session-pool.ts';
 import { fetchListingPage } from '../platforms/wg-gesucht/http.ts';
 import { parseListingHtml as parseKleinanzeigenListingHtml } from '../platforms/kleinanzeigen/parse.ts';
 import { isKleinanzeigenHost } from '../platforms/kleinanzeigen/url.ts';
@@ -295,74 +300,44 @@ export async function runLiveHousingAutoSearch(
 
 	const filterCandidates = filterable.map(({ candidate, detail }) => toFilterCandidate(candidate, detail));
 	const minModels = options.minModels ?? 2;
-	const usedModels = [...selection.selected];
 	const skipped = [...selection.skipped];
-	const filterRuns: ModelFilterRunResult[] = [];
+	const usedModels = [...selection.selected];
 	let remainingPool = pool.filter((key) => !usedModels.includes(key));
-	let goodModels = 0;
+	let filterRuns: ModelFilterRunResult[] = [];
+	let merge: { enough: boolean; decisions: MergedFilterDecision[] } | null = null;
+	const backend: LiveSessionBackend = options.backend ?? 'herdr';
 
-	const runModels = async (modelKeys: string[]): Promise<void> => {
-		const filterModels: FilterModel[] = modelKeys.map((key) => ({
-			key,
-			name: modelNames.get(key) ?? key,
-		}));
-		const runs = filterCandidates.length > 0
-			? await runLiveModelFilterBatch({
-				candidates: filterCandidates,
-				criteria,
-				models: filterModels,
-				binaryPath: options.binaryPath,
-				backend: options.backend,
-				herdrPath: options.herdrPath,
-				timeoutMs: options.filterTimeoutMs ?? 240000,
-			})
-			: [];
-		filterRuns.push(...runs);
-		goodModels += runs.filter((run) => run.ok).length;
-	};
-
-	await runModels(usedModels);
-	// A selected model can still fail at filter time (provider error). Probe a
-	// replacement from the remaining available pool instead of leaving the
-	// filter incomplete; never rerun the failed model blindly. A Freebuff
-	// usage-policy block stops immediately: no retries, no extra prompts.
-	for (
-		let attempt = 0;
-		attempt < 3
-			&& goodModels < minModels
-			&& remainingPool.length > 0
-			&& !filterRuns.some((run) => run.policyBlocked)
-		&& !selection.policyBlocked;
-		attempt++
-	) {
-		const extra = await autoSelectFilterModels({
-			candidates: remainingPool,
-			probe,
-			minCount: minModels - goodModels,
-			maxRounds: 1,
-		});
-		if (extra.policyBlocked) {
-			selection.skipped.push(...extra.skipped);
-			selection.policyBlocked = true;
-			break;
-		}
-		if (extra.selected.length === 0) break;
-		usedModels.push(...extra.selected);
-		skipped.push(...extra.skipped);
-		remainingPool = remainingPool.filter((key) => !extra.selected.includes(key));
-		await runModels(extra.selected);
-	}
-	selection.selected = usedModels;
-	selection.skipped = skipped;
-	selection.enough = goodModels >= minModels;
-
-	const merge = filterCandidates.length > 0
-		? mergeModelFilterDecisions(
-			filterCandidates.map((candidate) => candidate.listingId),
-			filterRuns,
+	if (filterCandidates.length > 0) {
+		const coordinator = await runModelFilterQueue({
+			candidates: filterCandidates,
+			criteria,
+			models: usedModels.map((key) => ({ key, name: modelNames.get(key) ?? key })),
+			replacementModels: remainingPool.map((key) => ({ key, name: modelNames.get(key) ?? key })),
 			minModels,
-		)
-		: null;
+			maxSeats: 4,
+			cleanupStale: backend === 'herdr'
+				? () => closeStaleHerdrFilterWorkspaces((args) => runCommand(options.herdrPath ?? 'herdr', args))
+				: undefined,
+			launch: (model, initialFiles) => FreebuffLiveSession.launch({
+				modelId: model.key,
+				modelArg: model.name,
+				binaryPath: options.binaryPath,
+				backend,
+				herdrPath: options.herdrPath,
+				initialFiles,
+				keepWorkDir: false,
+			}),
+		});
+		filterRuns = coordinator.filterRuns;
+		merge = coordinator.merge;
+		selection.selected = coordinator.selectedModels;
+		selection.skipped = skipped;
+		selection.enough = coordinator.merge.enough;
+		selection.policyBlocked = coordinator.halted;
+	} else {
+		selection.enough = selection.selected.length >= minModels;
+		merge = null;
+	}
 
 	return {
 		sourceResults,

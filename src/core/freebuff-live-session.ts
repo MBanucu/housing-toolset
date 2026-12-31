@@ -44,7 +44,7 @@ export interface TerminalCommandResult {
 /** Test seam: run one command and return its result. */
 export type CommandRunner = (args: string[]) => TerminalCommandResult;
 
-function runCommand(binary: string, args: string[]): TerminalCommandResult {
+export function runCommand(binary: string, args: string[]): TerminalCommandResult {
 	const result = spawnSync(binary, args, { encoding: 'utf8' });
 	return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
 }
@@ -357,6 +357,14 @@ export class FreebuffLiveSession implements SessionHandle {
 		if (!name || name.includes('/')) return null;
 		const path = join(this.workDir, name);
 		return existsSync(path) ? readFileSync(path, 'utf8') : null;
+	}
+
+	/** Remove one file from the session work dir (for the stale output.json fence). */
+	deleteFile(name: string): void {
+		if (!name || name.includes('/') || name === '..' || name === '.') {
+			throw new Error(`invalid file name: ${name}`);
+		}
+		rmSync(join(this.workDir, name), { force: true });
 	}
 
 	capturePane(): string {

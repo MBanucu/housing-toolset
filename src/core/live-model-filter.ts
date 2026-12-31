@@ -101,11 +101,13 @@ The housing offer input to analyze is in the user prompt. It starts with a gener
 - Reject or flag explicit age-restricted, gender-restricted, employment-only offers, minimum contract terms, fixed end dates, "Wohnen auf Zeit", "Zwischenmiete", and subleases/precarious offers. If term, notice period or minimum term is simply not stated, ask a question; do not flag missing information.
 - Flag explicit mandatory hidden costs or restrictions that exclude Michael (single person receiving Grundsicherung). Optional or unclear costs and missing deposit details go into questions.${excluded}
 
-Write valid JSON ONLY to output.json in the current working directory with this exact shape:
+The user prompt contains exactly one housing offer, a generatedAt timestamp, a leaseId and a sessionEpoch. Write valid JSON ONLY to output.json in the current working directory with this exact shape:
 {
   "results": [
     {
       "listingId": "<id>",
+      "leaseId": "<leaseId copied unchanged from the prompt>",
+      "sessionEpoch": <sessionEpoch integer copied unchanged from the prompt>,
       "passed": true or false,
       "flagged": true or false,
       "flags": ["only explicit disqualifying facts; empty when none"],
@@ -126,7 +128,7 @@ Write valid JSON ONLY to output.json in the current working directory with this 
     }
   ]
 }
-Set passed=false and flagged=true only when flags is non-empty (explicit disqualifying facts). Missing information belongs in questions and must leave passed=true and flagged=false when there is no explicit disqualifier. Every candidate listingId from the prompt must appear once. After writing output.json, reply with a one-line confirmation.`;
+Set passed=false and flagged=true only when flags is non-empty (explicit disqualifying facts). Missing information belongs in questions and must leave passed=true and flagged=false when there is no explicit disqualifier. Copy leaseId and sessionEpoch unchanged from the prompt; a result with a missing or different leaseId or sessionEpoch is rejected. The single listingId from the prompt must appear once. After writing output.json, reply with a one-line confirmation.`;
 }
 
 function filterValue(value: string | number | boolean | null | undefined): string {
@@ -144,9 +146,13 @@ function filterValue(value: string | number | boolean | null | undefined): strin
  */
 export function buildHousingFilterPrompt(
 	candidates: FilterCandidate[],
-	options: { generatedAt?: string } = {},
+	options: { generatedAt?: string; leaseId?: string; sessionEpoch?: number } = {},
 ): string {
 	const generatedAt = options.generatedAt ?? new Date().toISOString();
+	const fence = [
+		...(options.leaseId !== undefined ? [`leaseId: ${options.leaseId}`] : []),
+		...(options.sessionEpoch !== undefined ? [`sessionEpoch: ${options.sessionEpoch}`] : []),
+	];
 	const blocks = candidates.map((candidate, index) => {
 		const fields = [
 			`Candidate ${index + 1}`,
@@ -179,16 +185,30 @@ export function buildHousingFilterPrompt(
 		];
 		return fields.join('; ');
 	});
-	return `Analyze this housing offer input (generatedAt: ${generatedAt}) according to ${FILTER_AGENTS_FILE} in the current working directory. Write output.json and then confirm. ${blocks.join(' || ')}`;
+	const header = [`generatedAt: ${generatedAt}`, ...fence].join('; ');
+	return `Analyze this housing offer input (${header}) according to ${FILTER_AGENTS_FILE} in the current working directory. Write output.json and then confirm. ${blocks.join(' || ')}`;
 }
 
-function parseDecision(raw: unknown, expectedId: string): ModelFilterDecision {
+export interface FilterResultFence {
+	leaseId: string;
+	sessionEpoch: number;
+}
+
+function parseDecision(raw: unknown, expectedId: string, fence?: FilterResultFence): ModelFilterDecision {
 	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
 		throw new Error(`filter output for ${expectedId} is not an object`);
 	}
 	const value = raw as Record<string, unknown>;
 	if (value.listingId !== expectedId) {
 		throw new Error(`filter output listingId mismatch: expected ${expectedId}, got ${String(value.listingId)}`);
+	}
+	if (fence) {
+		if (value.leaseId !== fence.leaseId) {
+			throw new Error(`filter output leaseId mismatch: expected ${fence.leaseId}, got ${String(value.leaseId)}`);
+		}
+		if (value.sessionEpoch !== fence.sessionEpoch) {
+			throw new Error(`filter output sessionEpoch mismatch: expected ${fence.sessionEpoch}, got ${String(value.sessionEpoch)}`);
+		}
 	}
 	if (typeof value.passed !== 'boolean' || typeof value.flagged !== 'boolean') {
 		throw new Error(`filter output for ${expectedId} lacks boolean passed/flagged`);
@@ -215,7 +235,11 @@ function parseDecision(raw: unknown, expectedId: string): ModelFilterDecision {
 	return decision;
 }
 
-export function parseHousingFilterOutput(raw: string, expectedIds: readonly string[]): ModelFilterDecision[] {
+export function parseHousingFilterOutput(
+	raw: string,
+	expectedIds: readonly string[],
+	fence?: FilterResultFence,
+): ModelFilterDecision[] {
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(raw);
@@ -242,12 +266,72 @@ export function parseHousingFilterOutput(raw: string, expectedIds: readonly stri
 		}
 		if (seen.has(id)) throw new Error(`filter output repeats listingId: ${id}`);
 		seen.add(id);
-		decisions.push(parseDecision(entry, id));
+		decisions.push(parseDecision(entry, id, fence));
 	}
 	for (const id of expectedIds) {
 		if (!seen.has(id)) throw new Error(`filter output is missing listingId: ${id}`);
 	}
 	return decisions;
+}
+
+export interface PerOfferDecisionEntry {
+	model: string;
+	decision: ModelFilterDecision;
+}
+
+/**
+ * Merge decisions aggregated per offer (from the durable offer queue). An
+ * offer is complete only when it has at least `minModels` decisions from
+ * distinct model keys; each decision must already be bound to the offer's
+ * listingId by the parser fence. Every model of a complete offer must pass.
+ */
+export function mergePerOfferDecisions(
+	expectedIds: readonly string[],
+	byOffer: ReadonlyMap<string, readonly PerOfferDecisionEntry[]>,
+	minModels = 2,
+): { enough: boolean; decisions: MergedFilterDecision[] } {
+	const decisions: MergedFilterDecision[] = expectedIds.map((listingId) => {
+		const entries: PerOfferDecisionEntry[] = [];
+		const seenModels = new Set<string>();
+		for (const entry of byOffer.get(listingId) ?? []) {
+			if (seenModels.has(entry.model)) continue;
+			if (entry.decision.listingId !== listingId) continue;
+			seenModels.add(entry.model);
+			entries.push(entry);
+		}
+		const flags: string[] = [];
+		const questions: string[] = [];
+		const models: string[] = [];
+		for (const entry of entries) {
+			models.push(entry.model);
+			for (const flag of entry.decision.flags) {
+				if (!flags.includes(flag)) flags.push(flag);
+			}
+			for (const question of entry.decision.questions) {
+				if (!questions.includes(question)) questions.push(question);
+			}
+		}
+		const complete = entries.length >= minModels;
+		const allPass = complete && entries.every((entry) =>
+			entry.decision.passed === true &&
+			entry.decision.flagged === false &&
+			entry.decision.flags.length === 0,
+		);
+		if (!complete) flags.unshift(`model filter incomplete: ${entries.length}/${minModels} models decided`);
+		if (complete && !allPass && flags.length === 0) flags.push('at least one model did not pass the listing');
+		return {
+			listingId,
+			passed: allPass,
+			flagged: !allPass,
+			flags: [...new Set(flags)],
+			questions: [...new Set(questions)],
+			models,
+		};
+	});
+	return {
+		enough: expectedIds.length > 0 && decisions.every((decision) => decision.models.length >= minModels),
+		decisions,
+	};
 }
 
 /** Merge per-model decisions. Every expected candidate must pass both models. */

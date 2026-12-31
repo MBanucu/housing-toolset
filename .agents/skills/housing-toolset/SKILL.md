@@ -145,6 +145,26 @@ Each filter session receives its task and criteria in an `AGENTS.md` file in its
 work directory, and the housing offer text is sent directly as the prompt. Each
 model writes `output.json`; a candidate is `passed` only when every selected
 model passes it unflagged. Everything else is flagged with reasons for review.
+
+The filter now runs as a bounded **session pool + durable offer queue**
+(`src/core/model-session-pool.ts`, `src/core/offer-queue.ts`,
+`src/core/model-filter-coordinator.ts`). One session is opened per selected
+model (2–4 seats, one session per model, DeepSeek excluded), each offer is
+sent to one model per prompt, and an offer is decided only by two decisions
+from two distinct model keys. Before every offer prompt the supervisor sends
+`/new` to the leased seat and waits for the Freebuff lifecycle events
+`session_started` (a new chat id) then `session_ready` for that id. `/new`
+rotates the chat id and clears the messages only; the work dir and `AGENTS.md`
+stay. After the new context is ready the stale `output.json` is deleted, and
+the prompt plus `output.json` carry a `leaseId` and `sessionEpoch` fence that
+must match. A seat that fails or reports `purchase_in_use` is recycled, the
+model is excluded for that offer only, and a replacement model from the
+remaining pool can take a seat. Each offer has a bounded attempt budget; when
+it is spent the offer is `blocked` for agent review. A usage-policy block
+halts the whole queue and closes all sessions. The SQLite queue
+(`filter-queue.sqlite` in the housing state dir) keeps pending offers and
+decisions; on start leased offers return to pending and stale `fbh-*` herdr
+workspaces are closed before new panes open.
 The search never drafts, sends, signs or modifies the ledger.
 
 Live pieces: `src/core/freebuff-live-session.ts` (socket-first tmux launcher and
