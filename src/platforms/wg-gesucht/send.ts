@@ -182,6 +182,9 @@ export type WorkerRunResult = {
 	title?: string;
 	tabId?: string;
 	exitCode?: number;
+	/** Structured index of the command that failed (0-based). Preferred over
+	 * message parsing when present. */
+	failedCommandIndex?: number | null;
 };
 
 export type SendWorkerPort = {
@@ -294,7 +297,13 @@ export function classifySendBatchFailure(
 	const parsed = parseWorkerErrorCommand(raw);
 	let failedCommandIndex: number | null = null;
 	let failedCommandKind: string | null = parsed?.kind || null;
-	if (parsed) {
+	// Prefer the structured failedCommandIndex from the worker when present.
+	if (typeof result.failedCommandIndex === 'number' && result.failedCommandIndex >= 0) {
+		failedCommandIndex = result.failedCommandIndex;
+		if (failedCommandIndex < commands.length) {
+			failedCommandKind = commands[failedCommandIndex].split(/\s+/, 1)[0] ?? failedCommandKind;
+		}
+	} else if (parsed) {
 		const truncated = parsed.command.endsWith('…');
 		const withoutEllipsis = truncated ? parsed.command.slice(0, -1) : parsed.command;
 		const index = commands.findIndex((command) =>
@@ -606,6 +615,21 @@ export async function runGuardedSend(
 			actor,
 			metadata: { stage: 'send_batch', code: batch.code ?? 'tool_error', ...failure }
 		});
+		// A failure that stopped before the contact click (or at the contact-link
+		// click rejected before execution) did not reach the platform: release the
+		// draft back to approved so it can be retried, instead of becoming
+		// terminal sent_unverified.
+		if (failure.preSendProof) {
+			ledger.releaseLoginRequired(record.id, {
+				reason: `pre-send failure before contact click: ${batch.code ?? 'tool_error'}`,
+				actor
+			});
+			throw new HousingToolsetError(
+				'login_required',
+				'WG-Gesucht send batch stopped before the contact link was clicked; the draft stays approved and can be retried',
+				{ requestId: record.id, state: 'approved', code: batch.code ?? 'tool_error' }
+			);
+		}
 		ledger.markSentUnverified(record.id, {
 			reason: `send batch outcome uncertain: ${batch.code ?? 'tool_error'}`,
 			actor

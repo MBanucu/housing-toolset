@@ -896,6 +896,32 @@ test('worker error in the send batch is uncertain: terminal sent_unverified, nev
 	}
 });
 
+test('pre-send phone CDP failure with failedCommandIndex is released to approved, not sent_unverified', async () => {
+	const h = seed();
+	try {
+		const { worker, calls } = makeWorker({
+			result: { ok: false, code: 'tool_error', message: 'step 1: goto url - element not found', failedCommandIndex: 0 }
+		});
+		const error = await expectError(
+			() =>
+				runGuardedSend(h.ledger, h.id, {
+					agent: 'freebuff-27',
+					worker,
+					pages: makePages({ status: 200, html: loggedInListing() })
+				}),
+			'login_required'
+		);
+		assert.equal(error.details.state, 'approved');
+		assert.equal(calls.length, 1);
+		assert.equal(h.ledger.get(h.id)!.state, 'approved');
+		const events = h.ledger.auditEvents(h.id).map((event) => event.event);
+		assert.ok(events.includes('send_error'));
+		assert.ok(events.includes('login_required'));
+	} finally {
+		h.cleanup();
+	}
+});
+
 test('messages parser matches checked thread markup and exact approved text', () => {
 	const input = { recipientName: RECIPIENT, listingTitle: LISTING_TITLE, messageText: MESSAGE };
 	const found = verifyMessageInThreads(
