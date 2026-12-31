@@ -30,10 +30,17 @@ export interface OfferForm {
 	propertyType: string;
 	livingArea: string;
 	rooms: string;
+	yearBuilt: string;
 	coldRent: string;
 	coldOperating: string;
 	heating: string;
+	heatingType: string;
+	hotWater: string;
+	heatingPayment: string;
 	warmRent: string;
+	parkingCost: string;
+	furnitureCost: string;
+	stepRent: string;
 	deposit: string;
 	depositInstallments: string;
 	startDate: string;
@@ -152,10 +159,17 @@ export function offerFormFromWgGesucht(listing: WgGesuchtListing): OfferForm {
 		propertyType: WG_PROPERTY_TYPES[listing.offerType] ?? '',
 		livingArea: text(listing.sizeSqm),
 		rooms: '',
+		yearBuilt: '',
 		coldRent: text(listing.rentEur),
 		coldOperating: text(listing.sideCostsEur ?? listing.otherCostsEur),
 		heating: '',
+		heatingType: '',
+		hotWater: '',
+		heatingPayment: '',
 		warmRent: text(listing.totalRentEur),
+		parkingCost: '',
+		furnitureCost: '',
+		stepRent: '',
 		deposit: text(listing.depositEur),
 		depositInstallments: '',
 		startDate: text(listing.availableFrom),
@@ -186,10 +200,17 @@ export function offerFormFromKleinanzeigen(listing: KleinanzeigenListing): Offer
 		propertyType: '',
 		livingArea: text(listing.sizeSqm),
 		rooms: text(listing.rooms),
+		yearBuilt: '',
 		coldRent: text(listing.coldRentEur),
 		coldOperating: text(listing.operatingCostsEur),
 		heating: text(listing.heatingCostsEur),
+		heatingType: '',
+		hotWater: '',
+		heatingPayment: '',
 		warmRent: text(listing.warmRentEur),
+		parkingCost: '',
+		furnitureCost: '',
+		stepRent: '',
 		deposit: text(listing.depositEur),
 		depositInstallments: '',
 		startDate: text(listing.availableFrom),
