@@ -1,0 +1,49 @@
+{
+  "ok": true,
+  "listingId": "14476805",
+  "url": "https://www.wg-gesucht.de/wg-zimmer-in-Karlsruhe-Beiertheim-Bulach.14476805.html",
+  "form": {
+    "landlordName": "",
+    "landlordAddress": "",
+    "landlordPhone": "",
+    "landlordEmail": "",
+    "propertyAddress": "Marie-Alexandra-Straße 76135 Karlsruhe Beiertheim-Bulach",
+    "propertyType": "Zimmer in 4er WG",
+    "livingArea": "15",
+    "rooms": "",
+    "coldRent": "350",
+    "coldOperating": "n.a.",
+    "heating": "",
+    "warmRent": "350",
+    "deposit": "",
+    "depositInstallments": "",
+    "startDate": "01.02.2027",
+    "term": "befristet",
+    "noticePeriod": "",
+    "tenantName": "Michael Banucu",
+    "notes": "1 Zimmer in 4er WG — Helles Zimmer mit schlichter Einrichtung — frei ab 01.02.2027, frei bis 01.07.2027 — 15 m² — 350 € — 4er WG (3 Männer), Studenten-WG, Geschlecht egal, möbliert"
+  },
+  "missingFields": [
+    "landlordName",
+    "landlordAddress",
+    "landlordPhone",
+    "landlordEmail",
+    "rooms",
+    "heating",
+    "deposit",
+    "depositInstallments",
+    "noticePeriod"
+  ],
+  "evidence": {
+    "propertyAddress": "Marie-Alexandra-Straße 76135 Karlsruhe Beiertheim-Bulach",
+    "propertyType": "1 Zimmer in 4er WG",
+    "livingArea": "Zimmergröße 15m²",
+    "coldRent": "Miete: 350€",
+    "coldOperating": "Nebenkosten: n.a.",
+    "warmRent": "Gesamtmiete 350€",
+    "startDate": "frei ab: 01.02.2027",
+    "term": "frei bis: 01.07.2027",
+    "notes": "4er WG ( 3 Männer ) Studenten-WG Geschlecht egal möbliert"
+  },
+  "blocked": null
+}

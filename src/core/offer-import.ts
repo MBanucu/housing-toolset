@@ -110,7 +110,35 @@ export function base64urlEncode(value: string): string {
 
 /** Decode a #offer= payload; exposed for tests and verification. */
 export function decodeOfferHash(hash: string): OfferForm {
-	return JSON.parse(decodeUrlSafeBase64(hash)) as OfferForm;
+	const parsed = (JSON.parse(decodeUrlSafeBase64(hash)) ?? {}) as Partial<OfferForm>;
+	return {
+		landlordName: parsed.landlordName || '',
+		landlordAddress: parsed.landlordAddress || '',
+		landlordPhone: parsed.landlordPhone || '',
+		landlordEmail: parsed.landlordEmail || '',
+		propertyAddress: parsed.propertyAddress || '',
+		propertyType: parsed.propertyType || '',
+		livingArea: parsed.livingArea || '',
+		rooms: parsed.rooms || '',
+		yearBuilt: parsed.yearBuilt || '',
+		coldRent: parsed.coldRent || '',
+		coldOperating: parsed.coldOperating || '',
+		heating: parsed.heating || '',
+		heatingType: parsed.heatingType || '',
+		hotWater: parsed.hotWater || '',
+		heatingPayment: parsed.heatingPayment || '',
+		warmRent: parsed.warmRent || '',
+		parkingCost: parsed.parkingCost || '',
+		furnitureCost: parsed.furnitureCost || '',
+		stepRent: parsed.stepRent || '',
+		deposit: parsed.deposit || '',
+		depositInstallments: parsed.depositInstallments || '',
+		startDate: parsed.startDate || '',
+		term: parsed.term || '',
+		noticePeriod: parsed.noticePeriod || '',
+		tenantName: parsed.tenantName || '',
+		notes: parsed.notes || '',
+	};
 }
 
 export function buildOfferHash(form: OfferForm): string {
@@ -123,7 +151,7 @@ export function buildOfferLink(form: OfferForm, lang: OfferLang = 'de'): string 
 
 /** Form keys that are still empty and must be filled by the user. */
 export function missingOfferFields(form: OfferForm): string[] {
-	return (Object.keys(form) as Array<keyof OfferForm>).filter((key) => form[key].trim() === '');
+	return (Object.keys(form) as Array<keyof OfferForm>).filter((key) => (form[key] ?? '').trim() === '');
 }
 
 function text(value: string | number | null | undefined): string {
