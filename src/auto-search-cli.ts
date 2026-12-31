@@ -74,7 +74,8 @@ if (options.json) {
 		console.log('Merged result:');
 		for (const decision of report.merge.decisions) {
 			console.log(`  ${decision.passed ? 'PASS   ' : 'FLAGGED'} [${decision.listingId}] ${titles.get(decision.listingId) ?? ''}`);
-			for (const reason of decision.reasons) console.log(`      - ${reason}`);
+			for (const flag of decision.flags) console.log(`      - flag: ${flag}`);
+			for (const question of decision.questions) console.log(`      ? ${question}`);
 		}
 	}
 }
