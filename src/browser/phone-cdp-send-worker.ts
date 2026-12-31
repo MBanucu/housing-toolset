@@ -111,7 +111,10 @@ export class PhoneCdpSendWorker implements SendWorkerPort {
               failedCommandIndex: i,
             };
           }
-          const clicked = await this.session.click(selector);
+          // Use JS click (el.click()) instead of mouse-event dispatch, because
+          // Bootstrap modals and other JS-driven UI (data-toggle="modal") only
+          // respond to the DOM click event, not to CDP Input.dispatchMouseEvent.
+          const clicked = await this.session.evaluate(`(function(){var el=document.querySelector(${JSON.stringify(selector)});if(!el)return false;el.click();return true;})()`) as boolean;
           if (!clicked) {
             await this.session.close();
             return {
