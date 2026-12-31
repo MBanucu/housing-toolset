@@ -101,8 +101,8 @@ export function detectLoginState(
     return 'unknown';
   }
   // kleinanzeigen
-  if (lower.includes('einloggen') || lower.includes('anmelden')) return 'logged_out';
   if (lower.includes('mein konto') || lower.includes('abmelden') || lower.includes('logout')) return 'logged_in';
+  if (lower.includes('einloggen') || lower.includes('anmelden')) return 'logged_out';
   return 'unknown';
 }
 
