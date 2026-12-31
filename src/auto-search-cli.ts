@@ -3,7 +3,7 @@
 //
 // Usage:
 //   node src/auto-search-cli.ts [--json] [--out report.json]
-//     [--binary <freebuff-binary>] [--backend tmux|herdr] [--herdr-path <path>]
+//     [--binary <freebuff-binary>] [--backend herdr|tmux] [--herdr-path <path>]
 //     [--min-models 2] [--probe-timeout-ms 60000]
 //     [--filter-timeout-ms 240000]
 
@@ -37,7 +37,7 @@ function parseArgs(argv: string[]): {
 		else if (arg === '--probe-timeout-ms') options.probeTimeoutMs = Number(argv[++i]);
 		else if (arg === '--filter-timeout-ms') options.filterTimeoutMs = Number(argv[++i]);
 		else if (arg === '--help' || arg === '-h') {
-			console.log('Usage: node src/auto-search-cli.ts [--json] [--out report.json] [--binary <path>] [--backend tmux|herdr] [--herdr-path <path>]');
+			console.log('Usage: node src/auto-search-cli.ts [--json] [--out report.json] [--binary <path>] [--backend herdr|tmux] [--herdr-path <path>] (default backend: herdr)');
 			process.exit(0);
 		} else {
 			throw new Error(`unknown argument: ${arg}`);

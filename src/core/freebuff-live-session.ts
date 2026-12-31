@@ -126,7 +126,7 @@ export interface LiveSessionOptions {
 	initialFiles?: Record<string, string>;
 	keepWorkDir?: boolean;
 	env?: Record<string, string>;
-	/** Terminal backend. Default: tmux. */
+	/** Terminal backend. Default: herdr. */
 	backend?: LiveSessionBackend;
 	/** Path to the herdr binary (herdr backend only). */
 	herdrPath?: string;
@@ -204,7 +204,7 @@ export class FreebuffLiveSession implements SessionHandle {
 		const socketPath = join(workDir, 'lifecycle.sock');
 		const server = createServer();
 		const sessionName = `fbh-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
-		const backend = options.backend ?? 'tmux';
+		const backend = options.backend ?? 'herdr';
 		const herdrPath = options.herdrPath ?? 'herdr';
 		const herdrRunner = options.herdrRunner ?? ((args: string[]) => runCommand(herdrPath, args));
 		const connections = new Set<Socket>();

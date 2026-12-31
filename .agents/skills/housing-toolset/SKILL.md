@@ -135,6 +135,15 @@ node src/auto-search-cli.ts --json     # machine-readable report
 node src/auto-search-cli.ts --out report.json
 ```
 
+The default terminal backend is **herdr** (since 2026-12-31, Michael's instruction).
+Model-filter sessions run in disposable herdr workspaces (`herdr workspace create
+--no-focus` / `herdr agent start --kind freebuff`), and prompts are submitted with
+`herdr agent prompt`, which handles the long offer text. Use `--herdr-path <path>`
+when `herdr` is not on `PATH`. The old tmux backend still exists with
+`--backend tmux` for fallback only: tmux `send-keys` rejects commands over about
+16 KB with `command too long`, and one filter prompt with eight full offer
+descriptions exceeds that limit, so long offers fail with the tmux backend.
+
 It fetches the configured Karlsruhe search pages (`src/core/housing-search-config.ts`:
 WG-Gesucht rooms and Kleinanzeigen flats, Stadtkreis Karlsruhe only), applies the
 hard filter and known-listing dedup from `applications.sqlite` and `ledger.sqlite`,

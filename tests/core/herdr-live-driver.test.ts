@@ -97,6 +97,26 @@ test('herdr backend creates a workspace pane and starts Freebuff with the model'
 	}
 });
 
+test('default backend is herdr when backend is not specified', async () => {
+	const fake = makeHerdr();
+	const baseDir = mkdtempSync(join(tmpdir(), 'fbh-test-'));
+	const session = await FreebuffLiveSession.launch({
+		modelId: 'm-1',
+		modelArg: 'Solar Mini 4.5',
+		baseDir,
+		herdrRunner: fake.runner,
+	});
+	try {
+		const createCall = fake.calls[0];
+		assert.deepEqual(createCall.slice(0, 2), ['workspace', 'create']);
+		const startCall = fake.calls[1];
+		assert.deepEqual(startCall.slice(0, 2), ['agent', 'start']);
+	} finally {
+		await session.close();
+		rmSync(baseDir, { recursive: true, force: true });
+	}
+});
+
 test('session_ready triggers prompt submission through herdr agent prompt', async () => {
 	const fake = makeHerdr();
 	const baseDir = mkdtempSync(join(tmpdir(), 'fbh-test-'));
