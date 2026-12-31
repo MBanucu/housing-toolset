@@ -38,6 +38,7 @@ import {
 	mergeModelFilterDecisions,
 	runLiveModelFilterBatch,
 	type FilterCandidate,
+	type FilterStructuredFields,
 	type FilterModel,
 	type MergedFilterDecision,
 	type ModelFilterRunResult,
@@ -64,6 +65,7 @@ export interface DetailResult {
 	description?: string | null;
 	availableFrom?: string | null;
 	sizeSqm?: number | null;
+	structured?: FilterStructuredFields;
 	source: 'wg-gesucht' | 'kleinanzeigen';
 }
 
@@ -97,6 +99,23 @@ export async function fetchCandidateDetails(candidate: HousingSearchCandidate): 
 			description: listing.description,
 			availableFrom: listing.availableFrom,
 			sizeSqm: listing.sizeSqm,
+			structured: {
+				listingOfferType: listing.offerType ?? null,
+				listingLocation: listing.location?.text ?? null,
+				listingRooms: null,
+				listingWgSize: listing.wgSize ?? null,
+				listingColdRentEur: listing.rentEur ?? null,
+				listingOperatingCostsEur: listing.sideCostsEur ?? null,
+				listingHeatingCostsEur: null,
+				listingOtherCostsEur: listing.otherCostsEur ?? null,
+				listingWarmRentEur: listing.totalRentEur ?? null,
+				listingDepositEur: listing.depositEur ?? null,
+				listingHandoverFeeEur: listing.handoverFeeEur ?? null,
+				listingAvailableUntil: listing.availableUntil ?? null,
+				listingPosterName: listing.posterName ?? null,
+				listingPosterType: listing.posterType ?? null,
+				listingContactRequiresLogin: listing.contactRequiresLogin ?? null,
+			},
 		};
 	}
 	const parsed = new URL(candidate.listingUrl);
@@ -124,11 +143,29 @@ export async function fetchCandidateDetails(candidate: HousingSearchCandidate): 
 		description: listing.description,
 		availableFrom: listing.availableFrom,
 		sizeSqm: listing.sizeSqm,
+		structured: {
+			listingOfferType: null,
+			listingLocation: listing.location?.text ?? null,
+			listingRooms: listing.rooms ?? null,
+			listingWgSize: null,
+			listingColdRentEur: listing.coldRentEur ?? null,
+			listingOperatingCostsEur: listing.operatingCostsEur ?? null,
+			listingHeatingCostsEur: listing.heatingCostsEur ?? null,
+			listingOtherCostsEur: null,
+			listingWarmRentEur: listing.warmRentEur ?? null,
+			listingDepositEur: listing.depositEur ?? null,
+			listingHandoverFeeEur: null,
+			listingAvailableUntil: null,
+			listingPosterName: listing.posterName ?? null,
+			listingPosterType: listing.adType ?? null,
+			listingContactRequiresLogin: listing.hasLoginGate ?? null,
+		},
 	};
-}
+	}
 
-function toFilterCandidate(candidate: HousingSearchCandidate, detail?: DetailResult): FilterCandidate {
+export function toFilterCandidate(candidate: HousingSearchCandidate, detail?: DetailResult): FilterCandidate {
 	return {
+		...detail?.structured,
 		listingId: candidate.listingId,
 		platform: candidate.platform,
 		url: candidate.listingUrl,

@@ -21,6 +21,7 @@ import {
 } from '../../src/core/live-model-filter.ts';
 import { parseFreebuffCatalogBody } from '../../src/core/freebuff-model-catalog.ts';
 import { loadKnownListingKeys } from '../../src/core/known-listings.ts';
+import { toFilterCandidate } from '../../src/core/housing-live-search.ts';
 
 test('configured Karlsruhe sources and criteria', () => {
 	assert.deepEqual(
@@ -43,6 +44,10 @@ test('filter task lives in AGENTS.md and the offer text is the prompt', () => {
 	assert.match(agents, /output\.json/);
 	assert.match(agents, /AGENTS\.md/);
 	assert.ok(!agents.includes('input.json'));
+	assert.match(agents, /FernUniversität in Hagen/);
+	assert.match(agents, /April 2027/);
+	assert.match(agents, /structured parser fields/);
+	assert.match(agents, /deposit, term, notice period, rent split/);
 	const prompt = buildHousingFilterPrompt([{
 		listingId: '4008407',
 		platform: 'wg-gesucht',
@@ -55,12 +60,86 @@ test('filter task lives in AGENTS.md and the offer text is the prompt', () => {
 		listingDescription: 'Erste Zeile\nZweite Zeile mit Studenten-WG.',
 		listingAvailableFrom: '01.01.2027',
 		listingSizeSqm: 22.1,
-	}]);
+		listingOfferType: 'wg_room',
+		listingLocation: 'Schlossplatz 1, 76131 Karlsruhe',
+		listingWgSize: 3,
+		listingColdRentEur: 400,
+		listingOperatingCostsEur: 100,
+		listingHeatingCostsEur: 20,
+		listingOtherCostsEur: 0,
+		listingWarmRentEur: 500,
+		listingDepositEur: 1200,
+		listingHandoverFeeEur: 600,
+		listingAvailableUntil: '01.07.2027',
+		listingPosterName: 'Alex',
+		listingPosterType: 'private',
+		listingContactRequiresLogin: true,
+	}], { generatedAt: '2026-12-31T10:00:00.000Z' });
 	assert.ok(!prompt.includes('\n'));
+	assert.match(prompt, /generatedAt: 2026-12-31T10:00:00\.000Z/);
 	assert.match(prompt, /AGENTS\.md/);
+	assert.match(prompt, /url: https:\/\/www\.wg-gesucht\.de\/x/);
 	assert.match(prompt, /listingId: 4008407/);
 	assert.match(prompt, /listingDescription: Erste Zeile Zweite Zeile mit Studenten-WG\./);
 	assert.match(prompt, /cardRentEur: 250/);
+	assert.match(prompt, /listingColdRentEur: 400/);
+	assert.match(prompt, /listingOperatingCostsEur: 100/);
+	assert.match(prompt, /listingWarmRentEur: 500/);
+	assert.match(prompt, /listingDepositEur: 1200/);
+	assert.match(prompt, /listingAvailableUntil: 01\.07\.2027/);
+});
+
+test('filter candidate carries structured parser fields and timestamp into the prompt', () => {
+	const candidate: HousingSearchCandidate = {
+		platform: 'wg-gesucht',
+		listingId: '14534399',
+		listingUrl: 'https://www.wg-gesucht.de/wg-zimmer-in-Karlsruhe-Beiertheim-Bulach.14534399.html',
+		title: 'Möbliertes Zimmer in 5er WG',
+		city: 'Karlsruhe',
+		locationText: 'Breite Straße 159, 76135 Karlsruhe',
+		sizeSqm: 13,
+		bruttokaltEur: 500,
+		offerType: 'wg_room',
+		recipientName: 'Private Nutzer',
+		restricted: false,
+	};
+	const detail = {
+		ok: true,
+		source: 'wg-gesucht' as const,
+		title: 'Direkt an der Alb möbliertes Zimmer in einer 5er WG sofort bezugsfertig',
+		description: 'Vollständige Beschreibung mit Studenten-WG und 13 m².',
+		availableFrom: '30.12.2026',
+		sizeSqm: 13,
+		structured: {
+			listingOfferType: 'wg_room',
+			listingLocation: 'Breite Straße 159 76135 Karlsruhe Beiertheim-Bulach',
+			listingWgSize: 5,
+			listingColdRentEur: 400,
+			listingOperatingCostsEur: 100,
+			listingWarmRentEur: 500,
+			listingDepositEur: 1200,
+			listingAvailableUntil: null,
+			listingPosterName: null,
+			listingPosterType: 'private',
+			listingContactRequiresLogin: true,
+		},
+	};
+	const fc = toFilterCandidate(candidate, detail);
+	assert.equal(fc.listingColdRentEur, 400);
+	assert.equal(fc.listingOperatingCostsEur, 100);
+	assert.equal(fc.listingWarmRentEur, 500);
+	assert.equal(fc.listingDepositEur, 1200);
+	assert.equal(fc.listingWgSize, 5);
+	assert.equal(fc.listingPosterType, 'private');
+	const prompt = buildHousingFilterPrompt([fc], { generatedAt: '2026-12-31T11:00:00.000Z' });
+	assert.match(prompt, /generatedAt: 2026-12-31T11:00:00\.000Z/);
+	assert.match(prompt, /url: https:\/\/www\.wg-gesucht\.de\/wg-zimmer-in-Karlsruhe-Beiertheim-Bulach\.14534399\.html/);
+	assert.match(prompt, /listingColdRentEur: 400/);
+	assert.match(prompt, /listingOperatingCostsEur: 100/);
+	assert.match(prompt, /listingWarmRentEur: 500/);
+	assert.match(prompt, /listingDepositEur: 1200/);
+	assert.match(prompt, /listingWgSize: 5/);
+	assert.match(prompt, /listingDescription: Vollständige Beschreibung mit Studenten-WG und 13 m²\./);
 });
 
 test('orchestration trusts the city check, not location.city, for outside towns', () => {

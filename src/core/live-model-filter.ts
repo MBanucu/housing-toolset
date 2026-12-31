@@ -8,7 +8,25 @@
 import type { HousingSearchCriteria } from './housing-search.ts';
 import { FreebuffLiveSession } from './freebuff-live-session.ts';
 
-export interface FilterCandidate {
+export interface FilterStructuredFields {
+	listingOfferType?: string | null;
+	listingLocation?: string | null;
+	listingRooms?: number | null;
+	listingWgSize?: number | null;
+	listingColdRentEur?: number | null;
+	listingOperatingCostsEur?: number | null;
+	listingHeatingCostsEur?: number | null;
+	listingOtherCostsEur?: number | null;
+	listingWarmRentEur?: number | null;
+	listingDepositEur?: number | null;
+	listingHandoverFeeEur?: number | null;
+	listingAvailableUntil?: string | null;
+	listingPosterName?: string | null;
+	listingPosterType?: string | null;
+	listingContactRequiresLogin?: boolean | null;
+}
+
+export interface FilterCandidate extends FilterStructuredFields {
 	listingId: string;
 	platform: string;
 	url: string;
@@ -67,17 +85,18 @@ function singleLine(value: string | null | undefined): string {
 export function buildFilterAgentsMarkdown(criteria: HousingSearchCriteria): string {
 	const coldCap = criteria.maxBruttokaltEur.toFixed(2);
 	const excluded = criteria.excludedTerms?.length
-		? `\nConfigured card prefilter terms (already applied to card data, still check the full text): ${criteria.excludedTerms.join(', ')}.`
+		? `\nConfigured card prefilter terms (already applied to card data; if one appears in the full text, inspect it, but do not reject student wording solely for that reason; apply the student context below): ${criteria.excludedTerms.join(', ')}.`
 		: '';
 	return `# Housing offer filter task
 
 You are a read-only housing-listing checker. Do not edit AGENTS.md or any existing file; the only file you create is output.json. Do not contact anyone.
 
-The housing offer text to analyze is in the user prompt. It contains one or more Karlsruhe housing candidates; each candidate includes listingId, platform, url, card title, card rent, card size, card city, listing title, listing availability/size and the full listing description. For each candidate, check the listing text and card data against these rules:
+The housing offer input to analyze is in the user prompt. It starts with a generatedAt timestamp and contains one or more Karlsruhe housing candidates; each candidate includes listingId, platform, url, card fields, structured parser fields (offer type, location, size, rooms, WG size, cold rent, operating/heating/other costs, warm rent, deposit, handover fee, availability, poster info, contact-login flag) and the full listing description. Read the full description as well as the structured fields: landlords often put deposit, term, notice period, rent split, furniture/handover costs and restrictions only in the text. Use values from the text when a structured field is unknown, and flag genuine ambiguity instead of guessing. For each candidate, check the listing text, structured fields and card data against these rules:
 - City must be Stadtkreis Karlsruhe (city of Karlsruhe). Surrounding towns such as Pfinztal, Ettlingen, Rheinstetten, Stutensee are not allowed.
 - Room/flat size must be at most ${criteria.maxSizeSqm} m², or flag unknown.
 - Rent: bruttokalt (cold rent + cold operating costs excluding heating) must be at most ${coldCap} EUR; warm rent should be at most about 611 EUR. Flag unknown or ambiguous rent splits for agent review.
-- Reject or flag student-only, age-restricted, gender-restricted, employment-only offers, minimum contract terms, fixed end dates, "Wohnen auf Zeit", "Zwischenmiete", and subleases/precarious offers.
+- Student wording: Michael is enrolled at FernUniversität in Hagen (part-time B.Sc. Mathematik) and his studies start in April 2027. Do not reject or flag a student-oriented offer solely because it is addressed to students or is a student WG. Judge student requirements for compatibility with his FernUniversität enrollment and April 2027 start; flag only a real incompatibility (for example, mandatory enrollment at another university such as KIT, required full-time in-person study, or formal student-only eligibility Michael cannot meet).
+- Reject or flag age-restricted, gender-restricted, employment-only offers, minimum contract terms, fixed end dates, "Wohnen auf Zeit", "Zwischenmiete", and subleases/precarious offers.
 - Look for hidden costs, deposit issues, and any restriction that excludes Michael (single person receiving Grundsicherung).${excluded}
 
 Write valid JSON ONLY to output.json in the current working directory with this exact shape:
@@ -94,6 +113,10 @@ Write valid JSON ONLY to output.json in the current working directory with this 
         "rent_warm_eur": number or null,
         "rent_cold_eur": number or null,
         "operating_costs_eur": number or null,
+        "deposit_eur": number or null,
+        "handover_fee_eur": number or null,
+        "available_from": "<text or unknown>",
+        "available_until": "<text or unknown>",
         "term": "<text or unknown>",
         "restrictions": ["..."]
       }
@@ -103,12 +126,24 @@ Write valid JSON ONLY to output.json in the current working directory with this 
 Set passed=false and flagged=true whenever a rule fails, information is ambiguous, or the offer is restricted. Every candidate listingId from the prompt must appear once. After writing output.json, reply with a one-line confirmation.`;
 }
 
+function filterValue(value: string | number | boolean | null | undefined): string {
+	if (value === null || value === undefined) return 'unknown';
+	if (typeof value === 'boolean') return value ? 'true' : 'false';
+	return singleLine(String(value)) || 'unknown';
+}
+
 /**
  * Build the prompt containing the actual housing offer text to analyze. The
  * prompt is flattened to a single line because the TUI input is submitted via
  * tmux; descriptions keep all their words, only line breaks collapse.
+ * generatedAt makes each run/model prompt distinct and is supplied by the
+ * caller when a deterministic value is needed (tests).
  */
-export function buildHousingFilterPrompt(candidates: FilterCandidate[]): string {
+export function buildHousingFilterPrompt(
+	candidates: FilterCandidate[],
+	options: { generatedAt?: string } = {},
+): string {
+	const generatedAt = options.generatedAt ?? new Date().toISOString();
 	const blocks = candidates.map((candidate, index) => {
 		const fields = [
 			`Candidate ${index + 1}`,
@@ -116,17 +151,32 @@ export function buildHousingFilterPrompt(candidates: FilterCandidate[]): string 
 			`platform: ${candidate.platform}`,
 			`url: ${candidate.url}`,
 			`cardTitle: ${singleLine(candidate.title) || 'unknown'}`,
-			`cardRentEur: ${candidate.cardRentEur ?? 'unknown'}`,
-			`cardSizeSqm: ${candidate.cardSizeSqm ?? 'unknown'}`,
-			`cardCity: ${candidate.cardCity ?? 'unknown'}`,
+			`cardRentEur: ${filterValue(candidate.cardRentEur)}`,
+			`cardSizeSqm: ${filterValue(candidate.cardSizeSqm)}`,
+			`cardCity: ${filterValue(candidate.cardCity)}`,
 			`listingTitle: ${singleLine(candidate.listingTitle) || 'unknown'}`,
-			`listingSizeSqm: ${candidate.listingSizeSqm ?? 'unknown'}`,
-			`listingAvailableFrom: ${candidate.listingAvailableFrom ?? 'unknown'}`,
+			`listingOfferType: ${filterValue(candidate.listingOfferType)}`,
+			`listingLocation: ${filterValue(candidate.listingLocation)}`,
+			`listingSizeSqm: ${filterValue(candidate.listingSizeSqm)}`,
+			`listingRooms: ${filterValue(candidate.listingRooms)}`,
+			`listingWgSize: ${filterValue(candidate.listingWgSize)}`,
+			`listingColdRentEur: ${filterValue(candidate.listingColdRentEur)}`,
+			`listingOperatingCostsEur: ${filterValue(candidate.listingOperatingCostsEur)}`,
+			`listingHeatingCostsEur: ${filterValue(candidate.listingHeatingCostsEur)}`,
+			`listingOtherCostsEur: ${filterValue(candidate.listingOtherCostsEur)}`,
+			`listingWarmRentEur: ${filterValue(candidate.listingWarmRentEur)}`,
+			`listingDepositEur: ${filterValue(candidate.listingDepositEur)}`,
+			`listingHandoverFeeEur: ${filterValue(candidate.listingHandoverFeeEur)}`,
+			`listingAvailableFrom: ${filterValue(candidate.listingAvailableFrom)}`,
+			`listingAvailableUntil: ${filterValue(candidate.listingAvailableUntil)}`,
+			`listingPosterName: ${filterValue(candidate.listingPosterName)}`,
+			`listingPosterType: ${filterValue(candidate.listingPosterType)}`,
+			`listingContactRequiresLogin: ${filterValue(candidate.listingContactRequiresLogin)}`,
 			`listingDescription: ${singleLine(candidate.listingDescription) || '(none)'}`,
 		];
 		return fields.join('; ');
 	});
-	return `Analyze this housing offer text according to ${FILTER_AGENTS_FILE} in the current working directory. Write output.json and then confirm. ${blocks.join(' || ')}`;
+	return `Analyze this housing offer input (generatedAt: ${generatedAt}) according to ${FILTER_AGENTS_FILE} in the current working directory. Write output.json and then confirm. ${blocks.join(' || ')}`;
 }
 
 function parseDecision(raw: unknown, expectedId: string): ModelFilterDecision {
@@ -274,9 +324,12 @@ export async function runLiveModelFilterBatch(
 ): Promise<ModelFilterRunResult[]> {
 	const expectedIds = options.candidates.map((candidate) => candidate.listingId);
 	const agents = buildFilterAgentsMarkdown(options.criteria);
-	const prompt = options.prompt ?? buildHousingFilterPrompt(options.candidates);
 	const results: ModelFilterRunResult[] = [];
 	for (const model of options.models) {
+		const generatedAt = new Date().toISOString();
+		const prompt = options.prompt
+			? `${options.prompt} generatedAt: ${generatedAt}.`
+			: buildHousingFilterPrompt(options.candidates, { generatedAt });
 		let session: FreebuffLiveSession | null = null;
 		try {
 			session = await FreebuffLiveSession.launch({
