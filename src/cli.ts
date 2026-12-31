@@ -6,6 +6,7 @@
 import { readFileSync } from 'node:fs';
 import { EXIT_CODES, HousingToolsetError, exitCodeForError, isHousingToolsetError } from './core/errors.ts';
 import { HousingLedger, type RequestRecord } from './core/ledger.ts';
+import { importOfferFromUrl } from './core/offer-import.ts';
 import { assertTransition } from './core/state-machine.ts';
 import { runGuardedSend as runKleinanzeigenGuardedSend } from './platforms/kleinanzeigen/send.ts';
 import {
@@ -112,6 +113,9 @@ function usage(): string {
 		'          (requires ' + LIVE_SEND_ENV + '=1 and an approved draft with matching hash)',
 		'  verify <id>                    placeholder; validates the request and exits non-zero',
 		'  thread <id>                    show recorded thread verification evidence',
+		'  offer-import <url> [--lang de|en]  read one allowlisted WG-Gesucht or Kleinanzeigen listing URL',
+		'          and print a prefilled Mietangebot link (#offer=...); missing fields are listed,',
+		'          never guessed; read-only, no cookies, no login, no browser',
 		'',
 		'Exit codes: 0 ok, 2 validation error, 3 not found, 4 state/approval conflict or pre-send check,',
 		'            5 adapter not implemented or not configured, 6 human check or unverified send.',
@@ -486,6 +490,27 @@ async function run(argv: string[]): Promise<number> {
 					process.stdout.write(`conversation id: ${view.conversationId ?? '(none)'}\n`);
 					process.stdout.write(`platform message id: ${view.platformMessageId ?? '(none)'}\n`);
 					if (view.lastError) process.stdout.write(`last error: ${view.lastError}\n`);
+				}
+				return EXIT_CODES.ok;
+			}
+			case 'offer-import': {
+				const parsed = parse(['lang']);
+				if (parsed.positionals.length !== 1) {
+					throw new HousingToolsetError('validation_error', 'offer-import needs exactly one listing URL');
+				}
+				const lang = stringFlag(parsed.flags, 'lang') ?? 'de';
+				if (lang !== 'de' && lang !== 'en') {
+					throw new HousingToolsetError('validation_error', '--lang must be de or en', { lang });
+				}
+				const result = await importOfferFromUrl(parsed.positionals[0], { lang });
+				if (wantsJson) printJson(result);
+				else {
+					process.stdout.write(`platform: ${result.platform}\n`);
+					process.stdout.write(`listing: ${result.listingUrl}\n`);
+					process.stdout.write(`link: ${result.link}\n`);
+					process.stdout.write(
+						`missing fields: ${result.missingFields.length ? result.missingFields.join(', ') : '(none)'}\n`
+					);
 				}
 				return EXIT_CODES.ok;
 			}
