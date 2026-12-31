@@ -25,11 +25,12 @@ export const RECOVERABLE_WG_CONTACT_LINK_SELECTORS = [
 ] as const;
 
 // Command sequence positions shared with buildSendCommands:
-// 0 goto, 1 load-readiness eval, 2 pre-contact guard eval, 3 open modal,
-// 4 modal-readiness/guard eval, 5 click the unique modal contact link.
-// Indices 0-4 cannot submit the contact form; index 3 only opens the modal.
-export const WG_CONTACT_CLICK_COMMAND_INDEX = 5;
-export const WG_PRE_CONTACT_COMMAND_KINDS = ['goto', 'eval', 'eval', 'click', 'eval'] as const;
+// 0 goto, 1 cdp viewport override, 2 load-readiness eval, 3 pre-contact guard
+// eval, 4 open modal, 5 modal-readiness/guard eval, 6 click the unique modal
+// contact link. Indices 0-5 cannot submit the contact form; index 4 only opens
+// the modal.
+export const WG_CONTACT_CLICK_COMMAND_INDEX = 6;
+export const WG_PRE_CONTACT_COMMAND_KINDS = ['goto', 'cdp', 'eval', 'eval', 'click', 'eval'] as const;
 
 // The legacy fallback (rows whose send_error predates stored preSendProof)
 // is pinned to the one approved pre-click record: Weststadt draft

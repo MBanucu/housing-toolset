@@ -199,7 +199,7 @@ test('CLI recover-pre-send returns a proven pre-click sent_unverified draft to a
 	try {
 		const ledger = new HousingLedger({ stateDir: dir });
 		const workerError =
-			`✗ step 5: click ${JSON.stringify(CONTACT_LINK_SELECTOR)} — ${CONTACT_LINK_SELECTOR} matched 3 elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)\n` +
+			`✗ step 6: click ${JSON.stringify(CONTACT_LINK_SELECTOR)} — ${CONTACT_LINK_SELECTOR} matched 3 elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)\n` +
 			'Page: https://www.wg-gesucht.de/wg-zimmer-in-Karlsruhe-Weststadt.14491385.html — "12 m2 – Helles WG-Zimmer in der Weststadt"';
 		let id: string;
 		try {
@@ -228,11 +228,11 @@ test('CLI recover-pre-send returns a proven pre-click sent_unverified draft to a
 				metadata: {
 					stage: 'send_batch',
 					code: 'tool_error',
-					failedCommandIndex: 5,
+					failedCommandIndex: 6,
 					failedCommandKind: 'click',
 					failureStage: 'contact_click_not_executed',
 					preSendProof: true,
-					workerStep: 5,
+					workerStep: 6,
 					workerError
 				}
 			});

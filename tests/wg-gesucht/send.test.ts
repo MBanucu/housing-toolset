@@ -36,6 +36,7 @@ import {
 	THREAD_NOT_FOUND_MARKER,
 	THREAD_RETRY_WAIT_MS,
 	THREAD_VERIFICATION_EVAL_COMMAND,
+	WG_VIEWPORT_COMMAND,
 	buildModalContactGuardCommand,
 	buildOpenThreadCommand,
 	buildPreSendGuardCommand,
@@ -49,6 +50,7 @@ import {
 	type SendWorkerPort,
 	type WorkerRunResult
 } from '../../src/platforms/wg-gesucht/send.ts';
+import { defaultMcpArgs } from '../../src/browser/transport.ts';
 import { cleanupSandbox, makeSandbox, readFakeState, readLog, startWorker, stopWorkerProc } from '../browser/helpers.ts';
 
 const ROOT = join(import.meta.dirname, '..', '..');
@@ -297,37 +299,38 @@ test('happy path: guard, send and thread verification run in exactly one worker 
 
 		const commands = calls[0].commands;
 		assert.equal(commands[0], `goto ${LISTING_URL}`);
-		assert.equal(commands[1], buildReadinessCommand());
-		assert.equal(commands[2], buildPreSendGuardCommand(RECIPIENT));
-		assert.ok(commands[2].includes(PRE_SEND_GUARD_MARKER));
-		assert.ok(commands[2].includes(JSON.stringify(RECIPIENT.toLowerCase())));
-		assert.equal(commands[3], `click ${JSON.stringify(CONTACT_OPEN_SELECTOR)}`);
-		assert.equal(commands[4], buildModalContactGuardCommand(RECIPIENT));
-		assert.equal(commands[5], `click ${JSON.stringify(CONTACT_LINK_SELECTOR)}`);
-		assert.equal(commands[6], 'wait 3000');
-		assert.equal(commands[7], `fill ${JSON.stringify(MESSAGE_FIELD_SELECTOR)} ${JSON.stringify(MESSAGE)}`);
-		assert.equal(commands[8], `click ${JSON.stringify(SUBMIT_BUTTON_SELECTOR)}`);
-		assert.equal(commands[9], 'wait 3000');
-		assert.equal(commands[10], `goto ${MESSAGES_URL}`);
-		assert.equal(commands[11], 'wait 3500');
-		assert.equal(commands[12], buildOpenThreadCommand(LISTING_TITLE));
-		assert.ok(commands[12].includes(OPEN_THREAD_MARKER));
-		assert.ok(commands[12].includes('div.panel-body[data-conversation_id]'));
-		assert.ok(commands[12].includes('.conversations_list_ad_title'));
-		assert.ok(commands[12].includes('/nachricht.html'));
-		assert.ok(commands[12].includes(THREAD_NOT_FOUND_MARKER));
-		assert.equal(commands[13], 'wait 3500');
-		assert.equal(commands[14], THREAD_VERIFICATION_EVAL_COMMAND);
-		assert.ok(commands[14].includes('#conversation_id'));
-		assert.ok(commands[14].includes('.conversation_ad_card_title'));
-		assert.ok(commands[14].includes('my_message'));
-		assert.ok(commands[14].includes('.message_text'));
-		assert.ok(commands[14].includes('#message_timestamp'));
-		assert.ok(commands[14].includes(`.slice(0,${THREAD_MESSAGE_TEXT_CAP})`));
-		assert.ok(!commands[14].includes('.slice(0,6000)'));
+		assert.equal(commands[1], WG_VIEWPORT_COMMAND);
+		assert.equal(commands[2], buildReadinessCommand());
+		assert.equal(commands[3], buildPreSendGuardCommand(RECIPIENT));
+		assert.ok(commands[3].includes(PRE_SEND_GUARD_MARKER));
+		assert.ok(commands[3].includes(JSON.stringify(RECIPIENT.toLowerCase())));
+		assert.equal(commands[4], `click ${JSON.stringify(CONTACT_OPEN_SELECTOR)}`);
+		assert.equal(commands[5], buildModalContactGuardCommand(RECIPIENT));
+		assert.equal(commands[6], `click ${JSON.stringify(CONTACT_LINK_SELECTOR)}`);
+		assert.equal(commands[7], 'wait 3000');
+		assert.equal(commands[8], `fill ${JSON.stringify(MESSAGE_FIELD_SELECTOR)} ${JSON.stringify(MESSAGE)}`);
+		assert.equal(commands[9], `click ${JSON.stringify(SUBMIT_BUTTON_SELECTOR)}`);
+		assert.equal(commands[10], 'wait 3000');
+		assert.equal(commands[11], `goto ${MESSAGES_URL}`);
+		assert.equal(commands[12], 'wait 3500');
+		assert.equal(commands[13], buildOpenThreadCommand(LISTING_TITLE));
+		assert.ok(commands[13].includes(OPEN_THREAD_MARKER));
+		assert.ok(commands[13].includes('div.panel-body[data-conversation_id]'));
+		assert.ok(commands[13].includes('.conversations_list_ad_title'));
+		assert.ok(commands[13].includes('/nachricht.html'));
+		assert.ok(commands[13].includes(THREAD_NOT_FOUND_MARKER));
+		assert.equal(commands[14], 'wait 3500');
+		assert.equal(commands[15], THREAD_VERIFICATION_EVAL_COMMAND);
+		assert.ok(commands[15].includes('#conversation_id'));
+		assert.ok(commands[15].includes('.conversation_ad_card_title'));
+		assert.ok(commands[15].includes('my_message'));
+		assert.ok(commands[15].includes('.message_text'));
+		assert.ok(commands[15].includes('#message_timestamp'));
+		assert.ok(commands[15].includes(`.slice(0,${THREAD_MESSAGE_TEXT_CAP})`));
+		assert.ok(!commands[15].includes('.slice(0,6000)'));
 		// One retry read after a short wait covers a slow thread page load.
-		assert.equal(commands[15], `wait ${THREAD_RETRY_WAIT_MS}`);
-		assert.equal(commands[16], THREAD_VERIFICATION_EVAL_COMMAND);
+		assert.equal(commands[16], `wait ${THREAD_RETRY_WAIT_MS}`);
+		assert.equal(commands[17], THREAD_VERIFICATION_EVAL_COMMAND);
 		assert.equal(commands.filter((line) => line === THREAD_VERIFICATION_EVAL_COMMAND).length, 2);
 		assert.equal(commands.filter((line) => line === `goto ${MESSAGES_URL}`).length, 1);
 		assert.ok(!commands.some((line) => line === 'goto https://www.wg-gesucht.de/nachrichten.html' && line.includes('nachricht.html?')));
@@ -1072,6 +1075,7 @@ test('contact selectors use the visible sticky button and unique modal link acro
 	const commands = buildSendCommands(LISTING_URL, MESSAGE, RECIPIENT, LISTING_TITLE);
 	assert.deepEqual(commands, [
 		`goto ${LISTING_URL}`,
+		WG_VIEWPORT_COMMAND,
 		buildReadinessCommand(),
 		buildPreSendGuardCommand(RECIPIENT),
 		`click ${JSON.stringify(CONTACT_OPEN_SELECTOR)}`,
@@ -1467,24 +1471,26 @@ test('classifySendBatchFailure records pre-click contact-link ambiguity separate
 			ok: false,
 			code: 'tool_error',
 			message:
-				`✗ step 5: click ${JSON.stringify(CONTACT_LINK_SELECTOR)} — ${CONTACT_LINK_SELECTOR} matched 3 elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)\n` +
+				`✗ step 6: click ${JSON.stringify(CONTACT_LINK_SELECTOR)} — ${CONTACT_LINK_SELECTOR} matched 3 elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)\n` +
 				`Page: ${LISTING_URL} — "12 m2 – Helles WG-Zimmer in der Weststadt"`
 		},
 		commands,
 		MESSAGE
 	);
-	assert.equal(strict.failedCommandIndex, 5);
+	assert.equal(strict.failedCommandIndex, 6);
 	assert.equal(strict.failedCommandKind, 'click');
 	assert.equal(strict.failureStage, 'contact_click_not_executed');
 	assert.equal(strict.preSendProof, true);
 	assert.match(strict.workerError, /matched 3 elements/);
 
-	// Readiness, guard and modal prep failures before the contact click are pre-send proof too.
+	// Viewport override, readiness, guards and modal prep failures before the
+	// contact click are pre-send proof too.
 	for (const { index, kind } of [
-		{ index: 1, kind: 'eval' },
+		{ index: 1, kind: 'cdp' },
 		{ index: 2, kind: 'eval' },
-		{ index: 3, kind: 'click' },
-		{ index: 4, kind: 'eval' }
+		{ index: 3, kind: 'eval' },
+		{ index: 4, kind: 'click' },
+		{ index: 5, kind: 'eval' }
 	]) {
 		const pre = classifySendBatchFailure(
 			{ ok: false, code: 'tool_error', message: `✗ step ${index}: ${commands[index]} — ReferenceError: document is not defined` },
@@ -1499,11 +1505,11 @@ test('classifySendBatchFailure records pre-click contact-link ambiguity separate
 
 	// A failure after the submit click (for example the open-thread eval) is never pre-send proof.
 	const post = classifySendBatchFailure(
-		{ ok: false, code: 'tool_error', message: `✗ step 12: ${commands[12]} — Error: POST_SEND_THREAD_NOT_FOUND` },
+		{ ok: false, code: 'tool_error', message: `✗ step 13: ${commands[13]} — Error: POST_SEND_THREAD_NOT_FOUND` },
 		commands,
 		MESSAGE
 	);
-	assert.equal(post.failedCommandIndex, 12);
+	assert.equal(post.failedCommandIndex, 13);
 	assert.equal(post.failureStage, 'after_contact_click');
 	assert.equal(post.preSendProof, false);
 
@@ -1516,4 +1522,85 @@ test('classifySendBatchFailure records pre-click contact-link ambiguity separate
 	assert.equal(unknown.failedCommandIndex, null);
 	assert.equal(unknown.failureStage, 'unknown');
 	assert.equal(unknown.preSendProof, false);
+});
+
+test('default Browser MCP args enable the CDP capability used for the send viewport', () => {
+	const args = defaultMcpArgs();
+	assert.deepEqual(args.slice(-2), ['--caps', 'cdp']);
+	assert.equal(args[args.length - 3], '@browsermcp/mcp@latest');
+});
+
+test('fake daemon at desktop width rejects readiness before the CDP viewport override', async () => {
+	const sandbox = makeSandbox();
+	let proc: Awaited<ReturnType<typeof startWorker>> | null = null;
+	try {
+		proc = await startWorker(sandbox, {
+			FAKE_MCP_WG_VIEWPORT: 'desktop',
+			FAKE_MCP_FAST_WAITS: '1'
+		});
+		const worker = createWorkerPort({ home: sandbox.home });
+		const result = await worker.run(
+			'freebuff-27',
+			[`goto ${LISTING_URL}`, buildReadinessCommand()],
+			{ blockedUrlPatterns: ['cuba.html'] }
+		);
+		assert.equal(result.ok, false);
+		assert.match(result.message ?? '', new RegExp(PRE_SEND_READY_TIMEOUT_MARKER));
+		const events = readLog(sandbox).map((entry) => entry.event);
+		assert.ok(!events.includes('viewport_override'));
+		assert.ok(!events.includes('readiness_check'));
+		assert.equal(readFakeState(sandbox).tabs.length, 0);
+	} finally {
+		await stopWorkerProc(proc);
+		cleanupSandbox(sandbox);
+	}
+});
+
+test('fake daemon at desktop width succeeds because the send batch applies the 960x1040 CDP viewport', async () => {
+	const sandbox = makeSandbox();
+	let proc: Awaited<ReturnType<typeof startWorker>> | null = null;
+	const dir = mkdtempSync(join(tmpdir(), 'housing-wg-send-daemon-'));
+	const ledger = new HousingLedger({ stateDir: join(dir, 'state') });
+	try {
+		const payloadFile = join(dir, 'thread-verification-payload.json');
+		writeFileSync(payloadFile, JSON.stringify(threadPayload()), 'utf8');
+		proc = await startWorker(sandbox, {
+			FAKE_MCP_EVAL_RESULT: payloadFile,
+			FAKE_MCP_FAST_WAITS: '1',
+			FAKE_MCP_WG_VIEWPORT: 'desktop'
+		});
+		const prepared = ledger.prepare(
+			{
+				platform: 'wg-gesucht',
+				listingUrl: LISTING_URL,
+				listingId: LISTING_ID,
+				recipientName: RECIPIENT,
+				purpose: 'mietangebot',
+				messageText: MESSAGE
+			},
+			{ actor: 'freebuff-27' }
+		);
+		const approved = ledger.approve(
+			prepared.request.id,
+			{ approvalRef: 'room-messages-3408-3434', approver: 'michael', messageSha256: prepared.request.message_sha256 },
+			{ actor: 'michael' }
+		);
+		const result = await runGuardedSend(ledger, approved.id, {
+			agent: 'freebuff-27',
+			worker: createWorkerPort({ home: sandbox.home }),
+			pages: makePages({ status: 200, html: LISTING_FIXTURE }),
+			listingCheck: 'public'
+		});
+		assert.equal(result.status, 'verified');
+		assert.equal(ledger.get(approved.id)!.state, 'verified');
+		const events = readLog(sandbox).map((entry) => entry.event);
+		assert.equal(events.filter((event) => event === 'viewport_override').length, 1);
+		assert.ok(events.indexOf('viewport_override') < events.indexOf('readiness_check'));
+		assert.equal(readFakeState(sandbox).tabs.length, 0);
+	} finally {
+		await stopWorkerProc(proc);
+		ledger.close();
+		rmSync(dir, { recursive: true, force: true });
+		cleanupSandbox(sandbox);
+	}
 });

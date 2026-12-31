@@ -29,9 +29,13 @@
 // checked read-only against the logged-in WG-Gesucht pages on 2026-12-30.
 // The listing has three matching "Nachricht senden" anchors: one in a hidden
 // modal, one in `#utilities_rhs`, and one in the hidden `.contact_box_sticky`
-// clone. At the 960 px viewport `#utilities_rhs` and its link are hidden, but
-// the round button `#ad_detail_contact_sticky` is visible and opens
-// `#ad_detail_contact_sticky_modal`, which holds the unique modal contact link.
+// clone. The desktop layout (for example Chrome's default 1920 px window) hides
+// the round sticky button and shows the recipient only in the right-hand
+// profile box. The send batch therefore overrides the tab viewport to 960x1040
+// with CDP before the readiness check, which exposes the sticky button
+// `#ad_detail_contact_sticky` and opens `#ad_detail_contact_sticky_modal` with
+// the unique modal contact link. The default Browser MCP args enable the `cdp`
+// capability.
 // The send flow therefore clicks the visible sticky button, waits for the
 // modal contact link to become visible, and clicks that unique modal link.
 // Both pre-click guards require exactly one visible sticky button, one modal
@@ -73,6 +77,8 @@ export const CONTACT_LINK_SELECTOR = WG_MODAL_CONTACT_LINK_SELECTOR;
 export const MESSAGE_FIELD_SELECTOR = '#message_input';
 export const SUBMIT_BUTTON_SELECTOR = '#messenger_form button[type=submit]';
 
+export const WG_VIEWPORT_COMMAND =
+	'cdp Emulation.setDeviceMetricsOverride {"width":960,"height":1040,"deviceScaleFactor":1,"mobile":false}';
 export const READINESS_TIMEOUT_MS = 3000;
 export const MODAL_READINESS_TIMEOUT_MS = 3000;
 export const PRE_SEND_READY_TIMEOUT_MARKER = 'PRE_SEND_READY_TIMEOUT';
@@ -243,6 +249,7 @@ export function buildSendCommands(
 ): string[] {
 	return [
 		`goto ${listingUrl}`,
+		WG_VIEWPORT_COMMAND,
 		buildReadinessCommand(),
 		buildPreSendGuardCommand(recipientName),
 		`click ${JSON.stringify(CONTACT_OPEN_SELECTOR)}`,
