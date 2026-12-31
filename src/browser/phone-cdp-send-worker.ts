@@ -45,6 +45,7 @@ export class PhoneCdpSendWorker implements SendWorkerPort {
           message: `step 1: goto ${initialUrl} - consent page detected`,
           url: initialCheck.url,
           title: initialCheck.title ?? undefined,
+          failedCommandIndex: 0,
         };
       }
       if (initialCheck.humanCheck) {
@@ -55,6 +56,7 @@ export class PhoneCdpSendWorker implements SendWorkerPort {
           message: `step 1: goto ${initialUrl} - human check page detected`,
           url: initialCheck.url,
           title: initialCheck.title ?? undefined,
+          failedCommandIndex: 0,
         };
       }
 
@@ -79,6 +81,7 @@ export class PhoneCdpSendWorker implements SendWorkerPort {
               message: `step ${stepNum}: goto ${targetUrl} - ${check.consent || checkBlocked(check.url) ? 'consent page detected' : 'human check page detected'}`,
               url: check.url,
               title: check.title ?? undefined,
+              failedCommandIndex: i,
             };
           }
           const page = await this.session.readPage();
@@ -105,6 +108,7 @@ export class PhoneCdpSendWorker implements SendWorkerPort {
               message: `step ${stepNum}: click ${selector} - element not found`,
               url,
               title: title ?? undefined,
+              failedCommandIndex: i,
             };
           }
           const clicked = await this.session.click(selector);
@@ -116,6 +120,7 @@ export class PhoneCdpSendWorker implements SendWorkerPort {
               message: `step ${stepNum}: click ${selector} - click failed`,
               url,
               title: title ?? undefined,
+              failedCommandIndex: i,
             };
           }
           continue;
@@ -126,7 +131,7 @@ export class PhoneCdpSendWorker implements SendWorkerPort {
           const selectorMatch = parts.match(/^("(?:[^"\\]|\\.)*")\s+(.*)$/s);
           if (!selectorMatch) {
             await this.session.close();
-            return { ok: false, code: 'tool_error', message: `step ${stepNum}: fill - invalid format`, url, title: title ?? undefined };
+            return { ok: false, code: 'tool_error', message: `step ${stepNum}: fill - invalid format`, url, title: title ?? undefined, failedCommandIndex: i };
           }
           const selector = JSON.parse(selectorMatch[1]);
           const text = JSON.parse(selectorMatch[2]);
@@ -139,6 +144,7 @@ export class PhoneCdpSendWorker implements SendWorkerPort {
               message: `step ${stepNum}: fill ${selector} - element not found`,
               url,
               title: title ?? undefined,
+              failedCommandIndex: i,
             };
           }
           continue;
@@ -162,6 +168,7 @@ export class PhoneCdpSendWorker implements SendWorkerPort {
               message: `step ${stepNum}: eval - ${msg}`,
               url,
               title: title ?? undefined,
+              failedCommandIndex: i,
             };
           }
           continue;
@@ -194,6 +201,7 @@ export class PhoneCdpSendWorker implements SendWorkerPort {
         message: `worker error: ${String(error?.message ?? error)}`,
         url,
         title: title ?? undefined,
+        failedCommandIndex: null,
       };
     }
   }
