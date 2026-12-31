@@ -548,7 +548,7 @@ const STRICT_CONTACT_ERROR =
 	'✗ step 1: click "a.wgg-btn-primary[href*=\'nachricht-senden\']" — a.wgg-btn-primary[href*=\'nachricht-senden\'] matched 3 elements. Use a ref from `snapshot -i`, add { exact: true }, or pick one with .first() or .nth(i)\n' +
 	'Page: https://www.wg-gesucht.de/wg-zimmer-in-Karlsruhe-Weststadt.14491385.html — "12 m2 – Helles WG-Zimmer in der Weststadt"';
 const CURRENT_STRICT_CONTACT_ERROR =
-	`✗ step 5: click ${JSON.stringify(CONTACT_LINK_SELECTOR)} — ${CONTACT_LINK_SELECTOR} matched 3 elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)\n` +
+	`✗ step 6: click ${JSON.stringify(CONTACT_LINK_SELECTOR)} — ${CONTACT_LINK_SELECTOR} matched 3 elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)\n` +
 	'Page: https://www.wg-gesucht.de/wg-zimmer-in-Karlsruhe-Weststadt.14491385.html — "12 m2 – Helles WG-Zimmer in der Weststadt"';
 const POST_CLICK_ERROR =
 	'✗ step 9: eval (()=>{/* WGG_OPEN_THREAD */ … — Error: POST_SEND_THREAD_NOT_FOUND\n' +
@@ -576,11 +576,11 @@ function seedUnverifiedForRecovery(ledger: HousingLedger, options: RecoverySeed 
 		: options.failureMeta ?? {
 				stage: 'send_batch',
 				code: 'tool_error',
-				failedCommandIndex: 5,
+				failedCommandIndex: 6,
 				failedCommandKind: 'click',
 				failureStage: 'contact_click_not_executed',
 				preSendProof: true,
-				workerStep: 5,
+				workerStep: 6,
 				workerError: CURRENT_STRICT_CONTACT_ERROR
 			};
 	if (!options.skipSendError) {
@@ -756,11 +756,11 @@ test('pinned legacy fallback recovers only the single Weststadt record with its 
 test('recoverPreSendFailure accepts metadata generated from the current buildSendCommands and classifySendBatchFailure', () => {
 	withLedger((ledger) => {
 		const commands = buildSendCommands(WG_DRAFT.listingUrl, MESSAGE, WG_DRAFT.recipientName, '12 m2 – Helles WG-Zimmer in der Weststadt');
-		const clickCommand = commands[5];
-		const workerError = `✗ step 5: ${clickCommand} — ${CONTACT_LINK_SELECTOR} matched 3 elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)\nPage: ${WG_DRAFT.listingUrl} — "12 m2 – Helles WG-Zimmer in der Weststadt"`;
+		const clickCommand = commands[6];
+		const workerError = `✗ step 6: ${clickCommand} — ${CONTACT_LINK_SELECTOR} matched 3 elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)\nPage: ${WG_DRAFT.listingUrl} — "12 m2 – Helles WG-Zimmer in der Weststadt"`;
 		const failure = classifySendBatchFailure({ ok: false, code: 'tool_error', message: workerError }, commands, MESSAGE);
 		assert.equal(failure.preSendProof, true);
-		assert.equal(failure.failedCommandIndex, 5);
+		assert.equal(failure.failedCommandIndex, 6);
 		assert.equal(failure.failureStage, 'contact_click_not_executed');
 
 		const id = seedUnverifiedForRecovery(ledger, {
@@ -771,7 +771,7 @@ test('recoverPreSendFailure accepts metadata generated from the current buildSen
 				failedCommandKind: failure.failedCommandKind,
 				failureStage: failure.failureStage,
 				preSendProof: failure.preSendProof,
-				workerStep: 5,
+				workerStep: 6,
 				workerError
 			}
 		});
@@ -785,14 +785,16 @@ test('recoverPreSendFailure accepts metadata generated from the current buildSen
 		});
 		assert.equal(recovered.state, 'approved');
 
-		// Readiness eval at index 1, guard eval at index 2, sticky-button click
-		// at index 3 and modal guard eval at index 4 are all before the
-		// contact-link click and must be recoverable with the current kinds.
+		// Viewport override at index 1, readiness eval at index 2, guard eval at
+		// index 3, sticky-button click at index 4 and modal guard eval at index
+		// 5 are all before the contact-link click and must be recoverable with
+		// the current kinds.
 		for (const { index, kind } of [
-			{ index: 1, kind: 'eval' },
+			{ index: 1, kind: 'cdp' },
 			{ index: 2, kind: 'eval' },
-			{ index: 3, kind: 'click' },
-			{ index: 4, kind: 'eval' }
+			{ index: 3, kind: 'eval' },
+			{ index: 4, kind: 'click' },
+			{ index: 5, kind: 'eval' }
 		]) {
 			withLedger((preLedger) => {
 				const preError = `✗ step ${index}: ${commands[index]} — ReferenceError: document is not defined\nPage: ${WG_DRAFT.listingUrl} — "12 m2 – Helles WG-Zimmer in der Weststadt"`;
@@ -826,14 +828,14 @@ test('recoverPreSendFailure accepts metadata generated from the current buildSen
 	});
 });
 
-test('recoverPreSendFailure accepts a readiness eval failure at command index 1', () => {
+test('recoverPreSendFailure accepts a readiness eval failure at command index 2', () => {
 	withLedger((ledger) => {
 		const title = '12 m2 – Helles WG-Zimmer in der Weststadt';
 		const commands = buildSendCommands(WG_DRAFT.listingUrl, MESSAGE, WG_DRAFT.recipientName, title);
-		const workerError = `✗ step 1: ${commands[1]} — Error: ${PRE_SEND_READY_TIMEOUT_MARKER}`;
+		const workerError = `✗ step 2: ${commands[2]} — Error: ${PRE_SEND_READY_TIMEOUT_MARKER}`;
 		const failure = classifySendBatchFailure({ ok: false, code: 'tool_error', message: workerError }, commands, MESSAGE);
 		assert.equal(failure.preSendProof, true);
-		assert.equal(failure.failedCommandIndex, 1);
+		assert.equal(failure.failedCommandIndex, 2);
 		assert.equal(failure.failureStage, 'before_contact_click');
 
 		const id = seedUnverifiedForRecovery(ledger, {
@@ -844,7 +846,7 @@ test('recoverPreSendFailure accepts a readiness eval failure at command index 1'
 				failedCommandKind: failure.failedCommandKind,
 				failureStage: failure.failureStage,
 				preSendProof: failure.preSendProof,
-				workerStep: 1,
+				workerStep: 2,
 				workerError
 			}
 		});
@@ -860,14 +862,14 @@ test('recoverPreSendFailure accepts a readiness eval failure at command index 1'
 	});
 });
 
-test('recoverPreSendFailure accepts a guard eval failure at command index 2', () => {
+test('recoverPreSendFailure accepts a guard eval failure at command index 3', () => {
 	withLedger((ledger) => {
 		const title = '12 m2 – Helles WG-Zimmer in der Weststadt';
 		const commands = buildSendCommands(WG_DRAFT.listingUrl, MESSAGE, WG_DRAFT.recipientName, title);
-		const workerError = `✗ step 2: ${commands[2]} — Error: ${PRE_SEND_GUARD_MARKER}`;
+		const workerError = `✗ step 3: ${commands[3]} — Error: ${PRE_SEND_GUARD_MARKER}`;
 		const failure = classifySendBatchFailure({ ok: false, code: 'tool_error', message: workerError }, commands, MESSAGE);
 		assert.equal(failure.preSendProof, true);
-		assert.equal(failure.failedCommandIndex, 2);
+		assert.equal(failure.failedCommandIndex, 3);
 		assert.equal(failure.failureStage, 'before_contact_click');
 
 		const id = seedUnverifiedForRecovery(ledger, {
@@ -878,7 +880,7 @@ test('recoverPreSendFailure accepts a guard eval failure at command index 2', ()
 				failedCommandKind: failure.failedCommandKind,
 				failureStage: failure.failureStage,
 				preSendProof: failure.preSendProof,
-				workerStep: 2,
+				workerStep: 3,
 				workerError
 			}
 		});

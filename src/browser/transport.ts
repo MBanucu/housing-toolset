@@ -22,6 +22,8 @@ export function defaultMcpArgs(host: string = DEFAULT_MCP_HOST): string[] {
     "npx",
     "--yes",
     "@browsermcp/mcp@latest",
+    "--caps",
+    "cdp",
   ];
 }
 

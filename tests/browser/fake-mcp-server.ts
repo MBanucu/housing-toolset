@@ -20,6 +20,7 @@ type FakeTab = {
   draftMessage?: string;
   contactOpen?: boolean;
   modalOpen?: boolean;
+  viewportNarrow?: boolean;
   sent?: boolean;
 };
 type FakeSentMessage = { adUrl: string; message: string; conversationId: string; messageId: string };
@@ -150,6 +151,32 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
   const outputs: string[] = [];
 
   for (const line of lines) {
+    const cdpViewportMatch = /^cdp\s+Emulation\.setDeviceMetricsOverride\s+(\{.*\})$/i.exec(line);
+    if (cdpViewportMatch) {
+      let metrics: any;
+      try {
+        metrics = JSON.parse(cdpViewportMatch[1]);
+      } catch {
+        throw new Error("invalid cdp viewport JSON");
+      }
+      if (
+        metrics?.width !== 960 ||
+        metrics?.height !== 1040 ||
+        metrics?.deviceScaleFactor !== 1 ||
+        metrics?.mobile !== false
+      ) {
+        throw new Error(`unsupported cdp viewport override: ${cdpViewportMatch[1]}`);
+      }
+      const state = readState();
+      const tab = currentTabId ? state.tabs.find((entry) => entry.id === currentTabId) : undefined;
+      if (!tab) throw new Error("no current tab for cdp viewport override");
+      tab.viewportNarrow = true;
+      writeState(state);
+      logEvent("viewport_override", { clientName, id: tab.id, width: 960, height: 1040 });
+      outputs.push("viewport 960x1040");
+      continue;
+    }
+
     const gotoMatch = /^goto:?\s+(.+)$/i.exec(line);
     if (gotoMatch) {
       let requestedUrl = gotoMatch[1].trim();
@@ -262,6 +289,7 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
           !tab.url.includes("wg-gesucht.de") ||
           tab.url.includes("/nachricht-senden/") ||
           tab.url.includes("/nachrichten.html") ||
+          (process.env.FAKE_MCP_WG_VIEWPORT === "desktop" && !tab.viewportNarrow) ||
           (process.env.FAKE_MCP_WG_VIEWPORT === "narrow" && line.includes("#utilities_rhs"))
         ) {
           throw new Error("PRE_SEND_READY_TIMEOUT");
@@ -286,6 +314,7 @@ async function executeBrowserCommands(commandsText: string): Promise<string> {
             !tab.url.includes("wg-gesucht.de") ||
             tab.url.includes("/nachricht-senden/") ||
             tab.url.includes("/nachrichten.html") ||
+            (process.env.FAKE_MCP_WG_VIEWPORT === "desktop" && !tab.viewportNarrow) ||
             (process.env.FAKE_MCP_WG_VIEWPORT === "narrow" && line.includes("#utilities_rhs"))
           ) {
             throw new Error("PRE_SEND_LOGIN_REQUIRED");
