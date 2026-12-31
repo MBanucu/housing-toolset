@@ -14,11 +14,12 @@ function makeFakeCdp() {
     async evaluate(id: string, expr: string) {
       if (expr === 'document.title') return 'Test';
       if (expr.includes('document.body ? document.body.innerText')) return 'Page body text content';
+      if (expr.includes('document.documentElement ? document.documentElement.outerHTML')) return '<html><body>Page body text content</body></html>';
       if (expr.includes('location.href')) return 'https://www.wg-gesucht.de/test.html';
       return null;
     },
     async setViewport(id: string, w: number, h: number) {},
-    async click(id: string, sel: string) {},
+    async click(id: string, x: number, y: number) {},
     async insertText(id: string, text: string) {},
   };
 }

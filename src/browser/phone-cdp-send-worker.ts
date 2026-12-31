@@ -8,10 +8,8 @@ import { PhoneCdpSendSession, isConsentPage, isHumanCheckPage } from './phone-cd
 
 export class PhoneCdpSendWorker implements SendWorkerPort {
   private readonly session: PhoneCdpSendSession;
-  private readonly cdp: any;
 
   constructor(cdp: any) {
-    this.cdp = cdp;
     this.session = new PhoneCdpSendSession(cdp);
   }
 
@@ -23,6 +21,13 @@ export class PhoneCdpSendWorker implements SendWorkerPort {
     const outputs: string[] = [];
     let url = '';
     let title: string | null = null;
+    const blockedPatterns = options.blockedUrlPatterns ?? [];
+
+    const checkBlocked = (u: string): boolean => {
+      return blockedPatterns.some((pattern) => {
+        try { return new RegExp(pattern).test(u); } catch { return u.includes(pattern); }
+      });
+    };
 
     try {
       // Open the session with the first goto URL.
@@ -30,14 +35,14 @@ export class PhoneCdpSendWorker implements SendWorkerPort {
       const initialUrl = firstGoto ? firstGoto.slice(5).trim() : 'about:blank';
       await this.session.open(initialUrl);
 
-      // Check consent/human-check after initial navigation.
+      // Check consent/human-check/blocked after initial navigation.
       const initialCheck = await this.session.isConsentOrHumanCheck();
-      if (initialCheck.consent) {
+      if (initialCheck.consent || checkBlocked(initialCheck.url)) {
         await this.session.close();
         return {
           ok: false,
           code: 'consent_required',
-          message: 'consent page detected',
+          message: `step 1: goto ${initialUrl} - consent page detected`,
           url: initialCheck.url,
           title: initialCheck.title ?? undefined,
         };
@@ -47,7 +52,7 @@ export class PhoneCdpSendWorker implements SendWorkerPort {
         return {
           ok: false,
           code: 'human_check_required',
-          message: 'human check page detected',
+          message: `step 1: goto ${initialUrl} - human check page detected`,
           url: initialCheck.url,
           title: initialCheck.title ?? undefined,
         };
@@ -60,16 +65,18 @@ export class PhoneCdpSendWorker implements SendWorkerPort {
         // Skip the first goto since we already navigated.
         if (i === commands.indexOf(firstGoto) && cmd === firstGoto) continue;
 
+        const stepNum = i + 1;
+
         if (cmd.startsWith('goto ')) {
           const targetUrl = cmd.slice(5).trim();
           await this.session.navigate(targetUrl);
           const check = await this.session.isConsentOrHumanCheck();
-          if (check.consent || check.humanCheck) {
+          if (check.consent || check.humanCheck || checkBlocked(check.url)) {
             await this.session.close();
             return {
               ok: false,
-              code: check.consent ? 'consent_required' : 'human_check_required',
-              message: check.consent ? 'consent page detected' : 'human check page detected',
+              code: check.consent || checkBlocked(check.url) ? 'consent_required' : 'human_check_required',
+              message: `step ${stepNum}: goto ${targetUrl} - ${check.consent || checkBlocked(check.url) ? 'consent page detected' : 'human check page detected'}`,
               url: check.url,
               title: check.title ?? undefined,
             };
@@ -88,13 +95,25 @@ export class PhoneCdpSendWorker implements SendWorkerPort {
 
         if (cmd.startsWith('click ')) {
           const selector = JSON.parse(cmd.slice(6).trim());
+          // Resolve selector to coordinates explicitly before clicking.
+          const coords = await this.session.evaluate(`(function(){var el=document.querySelector(${JSON.stringify(selector)});if(!el)return null;var r=el.getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+r.height/2};})()`) as { x: number; y: number } | null;
+          if (!coords) {
+            await this.session.close();
+            return {
+              ok: false,
+              code: 'tool_error',
+              message: `step ${stepNum}: click ${selector} - element not found`,
+              url,
+              title: title ?? undefined,
+            };
+          }
           const clicked = await this.session.click(selector);
           if (!clicked) {
             await this.session.close();
             return {
               ok: false,
               code: 'tool_error',
-              message: `click failed: element not found ${selector}`,
+              message: `step ${stepNum}: click ${selector} - click failed`,
               url,
               title: title ?? undefined,
             };
@@ -103,13 +122,11 @@ export class PhoneCdpSendWorker implements SendWorkerPort {
         }
 
         if (cmd.startsWith('fill ')) {
-          // fill <selector> <text>
           const parts = cmd.slice(5).trim();
-          // Parse: first JSON string is selector, rest is text
           const selectorMatch = parts.match(/^("(?:[^"\\]|\\.)*")\s+(.*)$/s);
           if (!selectorMatch) {
             await this.session.close();
-            return { ok: false, code: 'tool_error', message: 'fill: invalid format', url, title: title ?? undefined };
+            return { ok: false, code: 'tool_error', message: `step ${stepNum}: fill - invalid format`, url, title: title ?? undefined };
           }
           const selector = JSON.parse(selectorMatch[1]);
           const text = JSON.parse(selectorMatch[2]);
@@ -119,7 +136,7 @@ export class PhoneCdpSendWorker implements SendWorkerPort {
             return {
               ok: false,
               code: 'tool_error',
-              message: `fill failed: element not found ${selector}`,
+              message: `step ${stepNum}: fill ${selector} - element not found`,
               url,
               title: title ?? undefined,
             };
@@ -138,22 +155,11 @@ export class PhoneCdpSendWorker implements SendWorkerPort {
             title = page.title;
           } catch (error: any) {
             const msg = String(error?.message ?? error);
-            // Check if it's a human-check or consent error
-            if (msg.includes('human_check') || msg.includes('cuba.html')) {
-              await this.session.close();
-              return {
-                ok: false,
-                code: 'human_check_required',
-                message: msg,
-                url,
-                title: title ?? undefined,
-              };
-            }
             await this.session.close();
             return {
               ok: false,
-              code: 'tool_error',
-              message: msg,
+              code: msg.includes('human_check') || msg.includes('cuba.html') ? 'human_check_required' : 'tool_error',
+              message: `step ${stepNum}: eval - ${msg}`,
               url,
               title: title ?? undefined,
             };
@@ -185,7 +191,7 @@ export class PhoneCdpSendWorker implements SendWorkerPort {
       return {
         ok: false,
         code: 'tool_error',
-        message: String(error?.message ?? error),
+        message: `worker error: ${String(error?.message ?? error)}`,
         url,
         title: title ?? undefined,
       };

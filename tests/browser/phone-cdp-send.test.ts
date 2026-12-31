@@ -30,8 +30,8 @@ function makeFakeCdp(overrides: Partial<any> = {}): any {
     async setViewport(id: string, width: number, height: number) {
       calls.push({ method: 'setViewport', args: [id, width, height] });
     },
-    async click(id: string, selector: string) {
-      calls.push({ method: 'click', args: [id, selector] });
+    async click(id: string, x: number, y: number) {
+      calls.push({ method: 'click', args: [id, x, y] });
     },
     async insertText(id: string, text: string) {
       calls.push({ method: 'insertText', args: [id, text] });

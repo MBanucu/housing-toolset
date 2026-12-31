@@ -37,8 +37,8 @@ export interface CdpClient {
   evaluate(targetId: string, expression: string): Promise<unknown>;
   /** Set the viewport dimensions for a target. */
   setViewport(targetId: string, width: number, height: number): Promise<void>;
-  /** Click an element by selector using CDP Input.dispatchMouseEvent. */
-  click(targetId: string, selector: string): Promise<void>;
+  /** Click at coordinates using CDP Input.dispatchMouseEvent. */
+  click(targetId: string, x: number, y: number): Promise<void>;
   /** Insert text into the focused element using CDP Input.insertText. */
   insertText(targetId: string, text: string): Promise<void>;
 }
@@ -55,7 +55,7 @@ export type ElementCheck = {
 };
 
 export type PhoneCdpReadResult =
-  | { type: 'page'; url: string; title: string | null; text: string; targetId: string; elementCheck?: ElementCheck }
+  | { type: 'page'; url: string; title: string | null; text: string; html: string; targetId: string; elementCheck?: ElementCheck }
   | { type: 'consent_required'; url: string; title: string | null; targetId: string; markers: string[] }
   | { type: 'human_check_required'; url: string; title: string | null; targetId: string; markers: string[] }
   | { type: 'error'; code: string; message: string; targetId: string | null };
@@ -139,6 +139,7 @@ export class PhoneCdpBackend {
 
       const title = await this.cdp.evaluate(targetId, 'document.title') as string | null;
       const text = await this.cdp.evaluate(targetId, 'document.body ? document.body.innerText : ""') as string;
+      const html = await this.cdp.evaluate(targetId, 'document.documentElement ? document.documentElement.outerHTML : ""') as string;
       const pageUrl = await this.cdp.evaluate(targetId, 'location.href') as string;
 
       // Stop on consent pages.
@@ -159,7 +160,7 @@ export class PhoneCdpBackend {
       if (elementSelector && targetId) {
         elementCheck = await this.checkElement(targetId, elementSelector);
       }
-      return { type: 'page', url: pageUrl || url, title: title ?? null, text: text || '', targetId, elementCheck };
+      return { type: 'page', url: pageUrl || url, title: title ?? null, text: text || '', html: html || '', targetId, elementCheck };
     } catch (error: any) {
       return { type: 'error', code: 'tool_error', message: String(error?.message ?? error), targetId };
     } finally {
@@ -217,7 +218,7 @@ export class PhoneCdpBackend {
       })()
     `) as { x: number; y: number } | null;
     if (!coords) return false;
-    await this.cdp.click(targetId, selector);
+    await this.cdp.click(targetId, coords.x, coords.y);
     return true;
   }
 
@@ -283,7 +284,7 @@ export class PhoneCdpSendSession {
       })()
     `) as { x: number; y: number } | null;
     if (!coords) return false;
-    await this.cdp.click(this.targetId, selector);
+    await this.cdp.click(this.targetId, coords.x, coords.y);
     return true;
   }
 

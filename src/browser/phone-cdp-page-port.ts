@@ -23,6 +23,6 @@ export class PhoneCdpPagePort implements SendPagePort {
     if (result.type === 'error') {
       return { status: 0, html: null };
     }
-    return { status: 200, html: result.text };
+    return { status: 200, html: result.html };
   }
 }
