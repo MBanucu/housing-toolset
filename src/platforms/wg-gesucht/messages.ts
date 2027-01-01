@@ -23,6 +23,7 @@
 // `parseThreadVerificationPayload` decodes that payload and
 // `verifyThreadPayload` applies the same checks as the HTML parser.
 
+import { createHash } from 'node:crypto';
 import { decodeEntities, parseAttribute } from '../../shared/html.ts';
 
 export interface MessagesVerificationInput {
@@ -132,7 +133,7 @@ export function validTimestamp(text: string): boolean {
 	);
 }
 
-function normalizeMessageText(value: string): string {
+export function normalizeMessageText(value: string): string {
 	return value
 		.replace(/\u00a0/g, ' ')
 		.replace(/\r\n/g, '\n')
@@ -140,6 +141,11 @@ function normalizeMessageText(value: string): string {
 		.map((line) => line.replace(/[ \t]+$/g, ''))
 		.join('\n')
 		.trim();
+}
+
+/** SHA-256 of the normalized outbound text; matches the browser eval's WebCrypto digest. */
+export function messageTextSha256(value: string): string {
+	return createHash('sha256').update(normalizeMessageText(value), 'utf8').digest('hex');
 }
 
 function matchesTitle(titleText: string, wantedTitle: string): boolean {
@@ -154,6 +160,10 @@ export interface ThreadVerificationMessage {
 	id: string | null;
 	text: string;
 	timestamp: string;
+	/** SHA-256 of the full normalized message text, when the browser eval returned it. */
+	textSha256?: string | null;
+	/** Full normalized message length in UTF-16 code units, when returned. */
+	textLength?: number | null;
 }
 
 export interface ThreadVerificationPayload {
@@ -214,7 +224,13 @@ export function parseThreadVerificationPayload(raw: unknown): ThreadVerification
 		if (typeof message.text !== 'string') continue;
 		const id = typeof message.id === 'string' && ID_PATTERN.test(message.id) ? message.id : null;
 		const timestamp = typeof message.timestamp === 'string' ? message.timestamp : '';
-		messages.push({ id, text: message.text, timestamp });
+		const hash = typeof message.textSha256 === 'string' ? message.textSha256.trim().toLowerCase() : null;
+		const textSha256 = hash && /^[0-9a-f]{64}$/.test(hash) ? hash : null;
+		const length =
+			typeof message.textLength === 'number' && Number.isInteger(message.textLength) && message.textLength >= 0
+				? message.textLength
+				: null;
+		messages.push({ id, text: message.text, timestamp, textSha256, textLength: length });
 	}
 	return { conversationId, title, adCardText, messages };
 }
@@ -234,6 +250,7 @@ export function verifyThreadPayload(
 	});
 
 	const wantedMessage = normalizeMessageText(input.messageText);
+	const wantedMessageHash = messageTextSha256(input.messageText);
 	const wantedRecipient = normalizeName(input.recipientName);
 	const wantedTitle = normalizeSpace(input.listingTitle);
 	if (!wantedMessage || !wantedRecipient || !wantedTitle) return missing('incomplete_draft');
@@ -251,7 +268,16 @@ export function verifyThreadPayload(
 	let sawMessage = false;
 	let sawTimestamp = false;
 	for (const message of payload.messages) {
-		if (normalizeMessageText(message.text) !== wantedMessage) continue;
+		// Prefer the full-text SHA-256 when present so messages longer than the
+		// preview cap (up to the ledger limit) still verify exactly. Payloads
+		// without a hash (older proofs and the HTML parser) use exact text.
+		const hasHash = typeof message.textSha256 === 'string' && message.textSha256.length > 0;
+		const hashMatches =
+			hasHash &&
+			message.textSha256 === wantedMessageHash &&
+			(message.textLength === undefined || message.textLength === null || message.textLength === wantedMessage.length);
+		const textMatches = !hasHash && normalizeMessageText(message.text) === wantedMessage;
+		if (!hashMatches && !textMatches) continue;
 		sawMessage = true;
 		const timestamp = normalizeSpace(message.timestamp);
 		if (!validTimestamp(timestamp)) continue;

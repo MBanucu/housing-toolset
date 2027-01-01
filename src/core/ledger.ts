@@ -522,6 +522,33 @@ export class HousingLedger {
 		});
 	}
 
+	// A guarded reply batch stopped at its pre-send list/thread guard before any
+	// fill or submit click. Nothing reached the platform; the draft goes back to
+	// approved with a pre_send_check_failed audit row so the same approved draft
+	// can be retried after the guard issue is resolved.
+	releasePreSendCheck(
+		id: string,
+		input: { reason: string; actor?: string; stage?: string; batchCode?: string }
+	): RequestRecord {
+		const reason = requireText(input.reason, 'reason', 1_000);
+		const stage = input.stage?.trim() || null;
+		const batchCode = input.batchCode?.trim() || null;
+		return this.transaction(() => {
+			const record = this.requireRow(id);
+			if (record.state !== 'sending') {
+				throw new HousingToolsetError('invalid_transition', `releasePreSendCheck requires state sending (current ${record.state})`, {
+					from: record.state,
+					to: 'approved'
+				});
+			}
+			return this.transition(record, 'approved', 'pre_send_check_failed', {
+				actor: input.actor,
+				reason,
+				metadata: { reason, stage, batchCode }
+			});
+		});
+	}
+
 	// Correct the recipient of an unsent, approved draft (for example after a
 	// pre-send poster_mismatch showed the platform account name). The message
 	// text, its hash and the approval binding stay unchanged. An approved draft
