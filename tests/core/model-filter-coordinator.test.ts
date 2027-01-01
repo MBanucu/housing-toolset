@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { KARLSRUHE_HOUSING_CRITERIA } from '../../src/core/housing-search-config.ts';
-import type { FilterCandidate, FilterModel } from '../../src/core/live-model-filter.ts';
+import { usagePolicyMessage, type FilterCandidate, type FilterModel } from '../../src/core/live-model-filter.ts';
 import { runModelFilterQueue } from '../../src/core/model-filter-coordinator.ts';
 import { OfferQueue } from '../../src/core/offer-queue.ts';
 import type { PoolSession } from '../../src/core/model-session-pool.ts';
@@ -380,6 +380,97 @@ test('a usage-policy block stops the whole queue and closes all sessions', async
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test('attempt cap bounds the lease count: no leaked seat and no lost vote at attempts=3 of maxAttempts=4', async () => {
+	const { dir, dbPath } = tempDb();
+	try {
+		// Offer A already spent 3 of 4 attempts on three earlier failed models.
+		const seed = new OfferQueue({ dbPath, maxAttempts: 4, minModels: 2 });
+		seed.addOffer(candidate('A'));
+		for (const key of ['x1', 'x2', 'x3']) {
+			assert.equal(seed.claimLease('A', key, `old-${key}`), true);
+			seed.failLease('A', key);
+		}
+		const seeded = seed.getOffer('A');
+		assert.equal(seeded?.attempts, 3);
+		assert.equal(seeded?.state, 'pending');
+		seed.close();
+
+		const { launch, sessions } = makeLauncher({});
+		const result = await runModelFilterQueue({
+			candidates: [candidate('A'), candidate('B')],
+			criteria: KARLSRUHE_HOUSING_CRITERIA,
+			models: [model('m1'), model('m2')],
+			dbPath,
+			launch,
+			maxAttempts: 4,
+		});
+		const offerA = result.offers.find((o) => o.listingId === 'A');
+		assert.ok(offerA);
+		assert.equal(offerA.attempts, 4, 'A uses its last attempt, not two more');
+		assert.equal(offerA.decisions.length, 1, 'the one valid vote is recorded, not lost');
+		assert.equal(offerA.state, 'blocked', 'a blocked offer stays blocked after a late decision');
+		// The seat that was not needed must stay usable for the next offer.
+		const offerB = result.offers.find((o) => o.listingId === 'B');
+		assert.ok(offerB);
+		assert.equal(offerB.state, 'decided');
+		assert.deepEqual(offerB.decisions.map((d) => d.modelKey).sort(), ['m1', 'm2']);
+		// Each model received A at most once; only one model was asked about A.
+		const askedA = sessions.filter((s) => s.offeredListingIds.includes('A'));
+		assert.equal(askedA.length, 1);
+		assert.ok(sessions.every((s) => s.closed));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test('a failed replacement launch does not use up the seat cap', async () => {
+	const { launch, sessions } = makeLauncher({
+		m1: {
+			onPrompt(session) {
+				session.push({ type: 'purchase_in_use' });
+			},
+		},
+	});
+	const launchWithFailure = async (m: FilterModel): Promise<PoolSession> => {
+		if (m.key === 'm3') throw new Error('replacement launch failed');
+		return launch(m);
+	};
+	const { dir, dbPath } = tempDb();
+	try {
+		const result = await runModelFilterQueue({
+			candidates: [candidate('A')],
+			criteria: KARLSRUHE_HOUSING_CRITERIA,
+			models: [model('m1'), model('m2')],
+			replacementModels: [model('m3'), model('m4')],
+			maxSeats: 3,
+			dbPath,
+			launch: launchWithFailure,
+		});
+		const offer = result.offers.find((o) => o.listingId === 'A');
+		assert.ok(offer);
+		assert.equal(offer.state, 'decided');
+		assert.deepEqual(offer.decisions.map((d) => d.modelKey).sort(), ['m2', 'm4']);
+		assert.equal(result.selectedModels.includes('m3'), false);
+		assert.equal(result.selectedModels.includes('m4'), true);
+		assert.ok(sessions.every((s) => s.closed));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test('the policy-refusal parser accepts both server wordings without requiring UTC', () => {
+	const current = 'Error Freebuff did not send this message because it looks like scripted or automated use, which is not allowed by the usage policy. Strikes reset at midnight UTC.';
+	const older = 'Error Freebuff did not send this message to the model. It breaks the usage policy (Scripted or automated use): it counts as strike 1 today. Strikes reset at midnight, when your daily hours refill.';
+	const parsedCurrent = usagePolicyMessage(current);
+	const parsedOlder = usagePolicyMessage(older);
+	assert.ok(parsedCurrent && /did not send this message/.test(parsedCurrent));
+	assert.ok(parsedOlder && /breaks the usage policy/.test(parsedOlder));
+	assert.ok(parsedOlder && /strike 1 today/.test(parsedOlder));
+	assert.ok(parsedOlder && /Strikes reset at midnight/.test(parsedOlder));
+	assert.equal(/UTC/.test(parsedOlder ?? ''), false, 'no hard-coded UTC');
+	assert.equal(usagePolicyMessage('all good, no refusal here'), null);
 });
 
 test('restart resumes a leased offer without repeating a recorded vote', async () => {

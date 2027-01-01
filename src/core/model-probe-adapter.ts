@@ -7,6 +7,8 @@
 // The launcher and the socket reader are injectable so the decision logic is
 // testable without a live Freebuff install.
 
+import { usagePolicyMessage } from './live-model-filter.ts';
+
 export interface LifecycleEvent {
 	type: string;
 	state?: string;
@@ -55,9 +57,7 @@ function isAdmitted(event: LifecycleEvent): boolean {
 
 
 function isPolicyBlocked(pane: string | undefined): boolean {
-	if (!pane) return false;
-	const normalized = pane.replace(/\s+/g, ' ');
-	return /usage policy|scripted or automated use/i.test(normalized);
+	return usagePolicyMessage(pane) !== null;
 }
 
 export function createProbeAdapter(options: ProbeAdapterOptions): ModelProbe {

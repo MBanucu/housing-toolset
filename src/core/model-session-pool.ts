@@ -18,7 +18,9 @@
 
 import { randomUUID } from 'node:crypto';
 import type { CommandRunner, LifecycleStreamEvent } from './freebuff-live-session.ts';
-import type { FilterModel } from './live-model-filter.ts';
+import { usagePolicyMessage, type FilterModel } from './live-model-filter.ts';
+
+export { usagePolicyMessage };
 
 export const FILTER_OUTPUT_FILE = 'output.json';
 export const FILTER_SESSION_LABEL_PREFIX = 'fbh-';
@@ -111,14 +113,6 @@ function sleep(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export function usagePolicyMessage(pane: string | null | undefined): string | null {
-	if (!pane) return null;
-	const normalized = pane.replace(/\s+/g, ' ');
-	if (!/usage policy|scripted or automated use/i.test(normalized)) return null;
-	const match = normalized.match(/Freebuff did not send this message.*?(?:strikes reset at midnight[^.]*\.|$)/i);
-	return (match?.[0] ?? 'Freebuff refused the prompt as a usage-policy violation').slice(0, 320);
-}
-
 function isPurchaseInUseEvent(event: LifecycleStreamEvent): boolean {
 	return event.type === 'purchase_in_use' || event.state === 'blocked_purchase_in_use';
 }
@@ -174,7 +168,7 @@ export class ModelSessionPool {
 		this.cleanupStale = options.cleanupStale;
 		for (const model of options.models) {
 			if (this.seenModelKeys.has(model.key)) continue;
-			if (this.slots.length >= this.maxSeats) break;
+			if (this.activeSeats() >= this.maxSeats) break;
 			this.seenModelKeys.add(model.key);
 			this.slots.push(this.makeSlot(model));
 		}
@@ -234,6 +228,21 @@ export class ModelSessionPool {
 		return this.slots.some((slot) => slot.model.key === modelKey);
 	}
 
+	/** True when this model key already had a seat in this pool (alive or failed). */
+	hasTriedModel(modelKey: string): boolean {
+		return this.seenModelKeys.has(modelKey);
+	}
+
+	/** Seats that can still take work: not dead and not held by purchase_in_use. */
+	private activeSeats(): number {
+		return this.slots.filter((slot) => slot.state !== 'dead' && slot.state !== 'bound').length;
+	}
+
+	/** True when another replacement seat may be admitted. */
+	canAddSeat(): boolean {
+		return !this.closed && !this.halted && this.activeSeats() < this.maxSeats;
+	}
+
 	/** Close stale panes, then launch one session per model (no probes beside the pool). */
 	async start(): Promise<void> {
 		if (this.cleanupStale) {
@@ -255,14 +264,15 @@ export class ModelSessionPool {
 	 * the seat became idle, else null.
 	 */
 	async addSeat(model: FilterModel): Promise<FilterModel | null> {
-		if (this.closed || this.halted) return null;
-		if (this.slots.length >= this.maxSeats) return null;
+		if (!this.canAddSeat()) return null;
 		if (this.seenModelKeys.has(model.key)) return null;
 		this.seenModelKeys.add(model.key);
 		const slot = this.makeSlot(model);
 		this.slots.push(slot);
 		await this.launchSlot(slot);
 		if (slot.state !== 'idle') {
+			// A failed launch recycles to `dead`; dead and bound seats do not
+			// count toward maxSeats, so later replacements can still fill the pool.
 			await this.recycle(slot, slot.lastError ?? 'replacement seat failed');
 			return null;
 		}
@@ -445,6 +455,21 @@ export class ModelSessionPool {
 				// Try another idle seat for the same offer.
 			}
 		}
+	}
+
+	/**
+	 * Return a lease that was never prompted (for example a queue claim that
+	 * was refused) to the pool so the seat can take other work. The offer is
+	 * removed from the seat's offered set because no prompt was sent.
+	 */
+	releaseLease(lease: SessionLease): boolean {
+		const slot = this.slots.find((candidate) => candidate.slotId === lease.slotId);
+		if (!slot || slot.leaseId !== lease.leaseId || slot.state !== 'prompting') return false;
+		slot.state = 'idle';
+		slot.leaseId = null;
+		slot.listingId = null;
+		slot.offered.delete(lease.listingId);
+		return true;
 	}
 
 	/**

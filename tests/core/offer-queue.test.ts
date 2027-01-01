@@ -96,6 +96,24 @@ test('a failed model is excluded for that offer only and counts against the atte
 	});
 });
 
+test('a late decision on a blocked offer is kept but does not reopen it', () => {
+	withDir((dbPath) => {
+		const queue = new OfferQueue({ dbPath, maxAttempts: 1, minModels: 2 });
+		try {
+			queue.addOffer(candidate('A'));
+			assert.equal(queue.claimLease('A', 'm1', 'l1'), true);
+			queue.failLease('A', 'm1');
+			assert.equal(queue.getOffer('A')?.state, 'blocked');
+			const after = queue.recordDecision('A', 'm2', decision('A'), 'l2');
+			assert.equal(after?.state, 'blocked');
+			assert.deepEqual(after?.decisions.map((d) => d.modelKey), ['m2']);
+			assert.equal(queue.nextLeasable(), null);
+		} finally {
+			queue.close();
+		}
+	});
+});
+
 test('recoverLeases returns leased offers to pending or partially_decided', () => {
 	withDir((dbPath) => {
 		const queue = new OfferQueue({ dbPath, maxAttempts: 4, minModels: 2 });

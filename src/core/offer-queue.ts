@@ -333,6 +333,14 @@ export class OfferQueue {
 			this.db
 				.prepare('DELETE FROM filter_offer_leases WHERE listing_id = ? AND model_key = ?')
 				.run(listingId, modelKey);
+			// A late decision for a blocked or already decided offer is kept for
+			// review, but it never reopens the offer.
+			if (row.state === 'blocked' || row.state === 'decided') {
+				this.db
+					.prepare('UPDATE filter_offers SET updated_at = ? WHERE listing_id = ?')
+					.run(this.now(), listingId);
+				return this.getOffer(listingId);
+			}
 			const count = Number(
 				(this.db.prepare('SELECT COUNT(*) AS count FROM filter_offer_decisions WHERE listing_id = ?').get(listingId) as { count: number }).count,
 			);

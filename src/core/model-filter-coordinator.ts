@@ -68,6 +68,7 @@ void noop;
 
 export async function runModelFilterQueue(options: FilterCoordinatorOptions): Promise<FilterCoordinatorResult> {
 	const minModels = options.minModels ?? 2;
+	const maxAttempts = options.maxAttempts ?? 4;
 	const agents = buildFilterAgentsMarkdown(options.criteria);
 	const queue = new OfferQueue({
 		dbPath: options.dbPath,
@@ -104,8 +105,15 @@ export async function runModelFilterQueue(options: FilterCoordinatorOptions): Pr
 
 		const addReplacement = async (): Promise<boolean> => {
 			while (replacementPool.length > 0) {
-				const model = replacementPool.shift() as FilterModel;
-				if (pool.hasSeat(model.key)) continue;
+				const model = replacementPool[0];
+				// A model that already had a seat (alive or failed) is not retried.
+				if (pool.hasTriedModel(model.key)) {
+					replacementPool.shift();
+					continue;
+				}
+				// Pool full: keep this and later replacements for when a seat frees.
+				if (!pool.canAddSeat()) return false;
+				replacementPool.shift();
 				const added = await pool.addSeat(model);
 				if (added) {
 					selectedModels.push(added.key);
@@ -122,15 +130,25 @@ export async function runModelFilterQueue(options: FilterCoordinatorOptions): Pr
 			const listingId = offer.listingId;
 			let guard = 0;
 			while (!pool.halted) {
-				if (guard > (options.maxAttempts ?? 4) * 2 + 2) break;
+				if (guard > maxAttempts * 2 + 2) break;
 				guard += 1;
 				const current = queue.getOffer(listingId);
 				if (!current || current.state === 'decided' || current.state === 'blocked') break;
 				const needed = minModels - current.decisions.length;
 				if (needed <= 0) break;
+				// Never lease more seats than the offer's remaining attempt budget:
+				// a refused claim would otherwise leak a seat and lose a vote.
+				const remainingAttempts = maxAttempts - current.attempts;
+				const wanted = Math.min(needed, Math.max(0, remainingAttempts));
+				if (wanted <= 0) {
+					if (current.state === 'pending' || current.state === 'partially_decided' || current.state === 'leased') {
+						queue.blockOffer(listingId);
+					}
+					break;
+				}
 				const excluded = queue.excludedFor(listingId);
 				const leases: SessionLease[] = [];
-				for (let i = 0; i < needed; i += 1) {
+				for (let i = 0; i < wanted; i += 1) {
 					const lease = await pool.lease({ listingId, excludedModels: excluded });
 					if (!lease) break;
 					excluded.add(lease.model.key);
@@ -146,7 +164,11 @@ export async function runModelFilterQueue(options: FilterCoordinatorOptions): Pr
 				}
 				const running: Array<Promise<{ lease: SessionLease; result: Awaited<ReturnType<ModelSessionPool['runLease']>> }>> = [];
 				for (const lease of leases) {
-					if (!queue.claimLease(listingId, lease.model.key, lease.leaseId)) continue;
+					if (!queue.claimLease(listingId, lease.model.key, lease.leaseId)) {
+						// Refused claim: no prompt was sent, so give the seat back.
+						pool.releaseLease(lease);
+						continue;
+					}
 					running.push((async () => {
 						const generatedAt = options.generatedAt?.() ?? new Date().toISOString();
 						const prompt = buildHousingFilterPrompt([current.candidate], {

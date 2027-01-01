@@ -415,11 +415,33 @@ export interface RunLiveFilterOptions {
 	herdrPath?: string;
 }
 
-function usagePolicyMessage(pane: string): string | null {
-	const normalized = pane.replace(/\s+/g, ' ');
+/**
+ * Detect a Freebuff usage-policy refusal in a pane capture and return the
+ * refusal text shown to the user (or a generic fallback). The single shared
+ * parser for all housing code.
+ *
+ * The server wording varies between refusals, so the match is loose: it
+ * accepts the "Freebuff did not send this message" opening (e.g. "...because
+ * it looks like scripted or automated use, which is not allowed by the usage
+ * policy. Strikes reset at midnight UTC.") and the "It breaks the usage
+ * policy" wording ("... (Scripted or automated use): it counts as strike 1
+ * today. Strikes reset at midnight, when your daily hours refill."). It never
+ * requires UTC or any fixed reset time and does not assume the reset actually
+ * happens.
+ */
+export function usagePolicyMessage(pane: string | null | undefined): string | null {
+	if (!pane) return null;
+	const normalized = pane.replace(/\s+/g, ' ').trim();
 	if (!/usage policy|scripted or automated use/i.test(normalized)) return null;
-	const match = normalized.match(/Freebuff did not send this message.*?(?:strikes reset at midnight[^.]*\.|$)/i);
-	return (match?.[0] ?? 'Freebuff refused the prompt as a usage-policy violation').slice(0, 320);
+	const opener = /It breaks the usage policy/i.exec(normalized) ?? /Freebuff did not send this message/i.exec(normalized);
+	if (!opener) return 'Freebuff refused the prompt as a usage-policy violation';
+	const tail = normalized.slice(opener.index);
+	// End after the first sentence, extended through a "strikes reset ..." sentence when present.
+	let end = tail.search(/\.(?:\s|$)/);
+	end = end >= 0 ? end + 1 : tail.length;
+	const reset = /strikes? reset[^.]*\./i.exec(tail);
+	if (reset && reset.index + reset[0].length > end) end = reset.index + reset[0].length;
+	return tail.slice(0, end).slice(0, 320);
 }
 
 export async function runLiveModelFilterBatch(
