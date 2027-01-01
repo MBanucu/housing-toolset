@@ -239,7 +239,9 @@ export function offerFormFromWgGesucht(listing: WgGesuchtListing): OfferForm {
 		rooms: '',
 		yearBuilt: '',
 		coldRent: text(listing.rentEur),
-		coldOperating: text(listing.sideCostsEur ?? listing.otherCostsEur),
+		// Warm rent includes Nebenkosten and Sonstige Kosten. An explicit 0 in
+		// sideCostsEur must not hide the Sonstige Kosten in otherCostsEur.
+		coldOperating: text((listing.sideCostsEur ?? 0) + (listing.otherCostsEur ?? 0)),
 		heating: '',
 		heatingType: '',
 		hotWater: '',
