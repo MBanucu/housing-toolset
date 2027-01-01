@@ -160,6 +160,38 @@ test('term comes only from explicit listing text and never defaults', () => {
 	);
 });
 
+test('WG-Gesucht coldOperating adds Nebenkosten and Sonstige Kosten', () => {
+	const base = {
+		title: 'Zimmer',
+		description: '',
+		location: null,
+		sizeSqm: null,
+		offerType: 'unknown',
+		totalRentEur: 452,
+		rentEur: 422,
+		sideCostsEur: 0,
+		otherCostsEur: 30,
+		depositEur: 800,
+		availableFrom: null,
+		availableUntil: null,
+		posterName: null,
+	} as unknown as WgGesuchtListing;
+
+	assert.equal(offerFormFromWgGesucht(base).coldOperating, '30', '0 Nebenkosten plus 30 Sonstige Kosten');
+	assert.equal(offerFormFromWgGesucht({ ...base, sideCostsEur: 50, otherCostsEur: null }).coldOperating, '50');
+	assert.equal(offerFormFromWgGesucht({ ...base, sideCostsEur: 20, otherCostsEur: 30 }).coldOperating, '50');
+	assert.equal(
+		offerFormFromWgGesucht({ ...base, sideCostsEur: null, otherCostsEur: null }).coldOperating,
+		'',
+		'unknown operating costs stay blank, not 0',
+	);
+	assert.equal(
+		offerFormFromWgGesucht({ ...base, sideCostsEur: undefined, otherCostsEur: undefined }).coldOperating,
+		'',
+		'undefined operating costs stay blank, not 0',
+	);
+});
+
 test('both importers default flatRate to false', () => {
 	const wgListing = {
 		title: 'Zimmer',
