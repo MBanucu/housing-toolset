@@ -52,6 +52,75 @@ test("two operations for hermes reuse one MCP session and one tab id, then close
   }
 });
 
+test("keepTab reuses one tab across batches for the same agent, and release or another agent closes it", async () => {
+  const sandbox = makeSandbox();
+  let proc = null;
+  try {
+    proc = await startWorker(sandbox);
+    const first = await runBrowserCommands(
+      "hermes",
+      ["goto https://example.com/keep-one", "get text"],
+      { home: sandbox.home, keepTab: true },
+    );
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.equal(first.tabId, "1");
+    assert.equal(readFakeState(sandbox).tabs.length, 1, "kept tab stays open after the batch");
+
+    const second = await runBrowserCommands(
+      "hermes",
+      ["goto https://example.com/keep-two", "get text"],
+      { home: sandbox.home, keepTab: true },
+    );
+    assert.equal(second.ok, true, JSON.stringify(second));
+    assert.equal(second.tabId, "1");
+    assert.match(second.output, /https:\/\/example\.com\/keep-two/);
+    assert.equal(readWorkerState(sandbox).activeTab.tabId, "1");
+    let log = readLog(sandbox);
+    assert.equal(log.filter((entry) => entry.event === "tab_open").length, 1);
+    assert.equal(log.filter((entry) => entry.event === "tab_close").length, 0);
+    assert.equal(readFakeState(sandbox).maxOpenTabs, 1);
+
+    // A normal batch for the same agent reuses the kept tab and closes it.
+    const third = await runBrowserCommands("hermes", ["goto https://example.com/keep-three", "get text"], {
+      home: sandbox.home,
+    });
+    assert.equal(third.ok, true, JSON.stringify(third));
+    assert.equal(third.tabId, "1");
+    log = readLog(sandbox);
+    assert.equal(log.filter((entry) => entry.event === "tab_open").length, 1);
+    assert.equal(log.filter((entry) => entry.event === "tab_close").length, 1);
+    assert.equal(readFakeState(sandbox).tabs.length, 0);
+
+    // A kept tab is closed by release and by a batch from another agent.
+    const kept = await runBrowserCommands("hermes", ["goto https://example.com/keep-four", "get text"], {
+      home: sandbox.home,
+      keepTab: true,
+    });
+    assert.equal(kept.ok, true, JSON.stringify(kept));
+    assert.equal(readFakeState(sandbox).tabs.length, 1);
+    const other = await runBrowserCommands(
+      "freebuff-26",
+      ["goto https://example.com/other-agent", "get text"],
+      { home: sandbox.home },
+    );
+    assert.equal(other.ok, true, JSON.stringify(other));
+    assert.equal(readFakeState(sandbox).tabs.length, 0);
+
+    const keptAgain = await runBrowserCommands("hermes", ["goto https://example.com/keep-five", "get text"], {
+      home: sandbox.home,
+      keepTab: true,
+    });
+    assert.equal(keptAgain.ok, true, JSON.stringify(keptAgain));
+    assert.equal(readFakeState(sandbox).tabs.length, 1);
+    const released = await releaseHumanCheck({ home: sandbox.home });
+    assert.equal(released.ok, true, JSON.stringify(released));
+    assert.equal(readFakeState(sandbox).tabs.length, 0);
+  } finally {
+    await stopWorkerProc(proc);
+    cleanupSandbox(sandbox);
+  }
+});
+
 test("hermes then freebuff-26 get separate named sessions with at most one tab", async () => {
   const sandbox = makeSandbox();
   let proc = null;

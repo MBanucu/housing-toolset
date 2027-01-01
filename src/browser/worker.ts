@@ -446,6 +446,12 @@ export class BrowserWorker {
     const blockedUrlPatterns: string[] = Array.isArray(params?.blockedUrlPatterns)
       ? params.blockedUrlPatterns.filter((item: unknown) => typeof item === "string")
       : [];
+    // A read-only batch can ask to keep its owned tab open so the next batch
+    // for the same agent reuses it instead of opening and closing a tab each
+    // time. Guarded sends never set this; `release`, `stop` and idle shutdown
+    // still close a kept tab.
+    const keepTab = params?.keepTab === true;
+    let keptTab = false;
 
     if (this.shuttingDown) {
       throw new BrowserWorkerError("shutting_down", "browser worker is shutting down");
@@ -486,15 +492,23 @@ export class BrowserWorker {
         this.saveState();
       }
 
-      // If this worker holds a tab for a different agent, do not open a second one.
+      // If this worker holds a tab for a different agent, do not open a second
+      // one. A tab kept open after another agent's batch is closed first, so
+      // the worker still owns at most one tab at a time. A cleanup failure or
+      // a human-check handoff keeps blocking as before.
       if (this.runtimeTab && this.runtimeTab.agent !== agent) {
-        const error = this.errorFromState(
-          "orphan_tab",
-          `tab ${this.runtimeTab.tabId} owned by ${this.runtimeTab.agent} is still open`,
-          { tabId: this.runtimeTab.tabId, url: this.runtimeTab.url, title: this.runtimeTab.title, agent: this.runtimeTab.agent },
-        );
-        this.setLastError(error.code, error.message, error.details);
-        throw error;
+        if (this.state.cleanupFailed) {
+          const error = this.errorFromState(
+            "orphan_tab",
+            `tab ${this.runtimeTab.tabId} owned by ${this.runtimeTab.agent} is still open`,
+            { tabId: this.runtimeTab.tabId, url: this.runtimeTab.url, title: this.runtimeTab.title, agent: this.runtimeTab.agent },
+          );
+          this.setLastError(error.code, error.message, error.details);
+          throw error;
+        }
+        const held = this.runtimeTab;
+        const heldSession = await this.ensureSessionInitialized(held.agent);
+        await this.cleanupOwnedTab(held.agent, heldSession, held.tabId, held.url, held.title ?? "");
       }
 
       session = await this.ensureSessionInitialized(agent);
@@ -612,7 +626,12 @@ export class BrowserWorker {
 
       const ownedUrl = this.runtimeTab!.url;
       const ownedTitle = this.runtimeTab.title ?? "";
-      await this.cleanupOwnedTab(agent, session, ownedTabId, ownedUrl, ownedTitle);
+      if (keepTab && !toolError) {
+        keptTab = true;
+        this.log("tab_kept", { agent, tabId: ownedTabId });
+      } else {
+        await this.cleanupOwnedTab(agent, session, ownedTabId, ownedUrl, ownedTitle);
+      }
 
       if (toolError) {
         this.setLastError(toolError.code, toolError.message, toolError.details);
@@ -632,7 +651,7 @@ export class BrowserWorker {
       this.log("operation_complete", { agent, tabId: ownedTabId });
       return result;
     } finally {
-      if (ownedTabId && !humanCheck && this.runtimeTab && this.runtimeTab.tabId === ownedTabId) {
+      if (!keptTab && ownedTabId && !humanCheck && this.runtimeTab && this.runtimeTab.tabId === ownedTabId) {
         // If an unexpected error happened in the middle of cleanup, record it.
         this.state.cleanupFailed = {
           agent,

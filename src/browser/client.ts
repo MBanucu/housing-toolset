@@ -11,6 +11,7 @@ import {
 export type RunOptions = {
   home?: string;
   blockedUrlPatterns?: string[];
+  keepTab?: boolean;
   start?: boolean;
   timeoutMs?: number;
 };
@@ -215,6 +216,7 @@ export async function runBrowserCommands(
         agent,
         commands,
         blockedUrlPatterns: options.blockedUrlPatterns ?? [],
+        keepTab: options.keepTab === true,
       },
       { home: options.home, start: options.start ?? true, timeoutMs: options.timeoutMs },
     );

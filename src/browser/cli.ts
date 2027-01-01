@@ -15,8 +15,10 @@ import path from "node:path";
 const USAGE = `Usage: node src/browser/cli.ts <command> [options]
 
 Commands:
-  run --agent <name> [--blocked <pattern>]... [--json] -- <browser command lines...>
+  run --agent <name> [--blocked <pattern>]... [--keep-tab] [--json] -- <browser command lines...>
       Run a browser command batch (argv lines or stdin) in one owned tab.
+      With --keep-tab the owned tab stays open after the batch so the next
+      batch for the same agent reuses it; release or stop closes it.
   status [--json]        Show worker pid, agents, active work, tab and last error.
   resume [--json]        Clear awaiting_human after Michael handled the page.
   release [--json]       Close the awaiting_human tab in the same session.
@@ -30,6 +32,7 @@ Common options:
 type ParsedArgs = {
   command: string;
   json: boolean;
+  keepTab: boolean;
   home?: string;
   agent?: string;
   blocked: string[];
@@ -41,6 +44,7 @@ function parseArgs(argv: string[]): ParsedArgs {
   const parsed: ParsedArgs = {
     command: argv[0] ?? "",
     json: false,
+    keepTab: false,
     blocked: [],
     positional: [],
     afterDash: [],
@@ -52,6 +56,7 @@ function parseArgs(argv: string[]): ParsedArgs {
   for (let i = 0; i < optionArgs.length; i++) {
     const arg = optionArgs[i];
     if (arg === "--json") parsed.json = true;
+    else if (arg === "--keep-tab") parsed.keepTab = true;
     else if (arg === "--home") parsed.home = optionArgs[++i];
     else if (arg === "--agent") parsed.agent = optionArgs[++i];
     else if (arg === "--blocked" || arg === "--blocked-url") parsed.blocked.push(optionArgs[++i] ?? "");
@@ -167,6 +172,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     const result = await runBrowserCommands(args.agent, commands, {
       home,
       blockedUrlPatterns: args.blocked,
+      keepTab: args.keepTab,
     });
     if (args.json) {
       printJson(result);
