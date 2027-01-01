@@ -9,6 +9,14 @@ import {
 	type PoolSession,
 } from '../../src/core/model-session-pool.ts';
 
+type SessionMode =
+	| 'ok'
+	| 'never-ready'
+	| 'purchase'
+	| 'snapshot-ready'
+	| 'snapshot-then-ready'
+	| 'snapshot-blocked';
+
 class ScriptedSession implements PoolSession {
 	readonly modelId: string;
 	readonly workDir = '/work/seat';
@@ -21,9 +29,9 @@ class ScriptedSession implements PoolSession {
 	private queue: LifecycleStreamEvent[] = [];
 	private wake: (() => void) | null = null;
 	private ended = false;
-	private mode: 'ok' | 'never-ready' | 'purchase';
+	private mode: SessionMode;
 
-	constructor(modelId: string, mode: 'ok' | 'never-ready' | 'purchase' = 'ok') {
+	constructor(modelId: string, mode: SessionMode = 'ok') {
 		this.modelId = modelId;
 		this.mode = mode;
 	}
@@ -56,8 +64,18 @@ class ScriptedSession implements PoolSession {
 			this.chat += 1;
 			this.current = `chat-${this.chat}`;
 			this.push({ type: 'session_ended', sessionId: old, reason: 'session_switched' });
-			this.push({ type: 'session_started', sessionId: this.current, cwd: this.workDir });
-			this.push({ type: 'session_ready', sessionId: this.current });
+			if (this.mode === 'snapshot-ready') {
+				// lifecycle v2: late subscriber sees the new id only in the snapshot
+				this.push({ type: 'lifecycle_hello', version: 1, supported_versions: [1, 2] });
+				this.push({ type: 'lifecycle_snapshot', schema_version: 2, sessionId: this.current, state: 'idle' });
+			} else if (this.mode === 'snapshot-then-ready') {
+				this.push({ type: 'lifecycle_hello', version: 1, supported_versions: [1, 2] });
+				this.push({ type: 'lifecycle_snapshot', schema_version: 2, sessionId: this.current, state: null });
+				this.push({ type: 'session_ready', sessionId: this.current });
+			} else {
+				this.push({ type: 'session_started', sessionId: this.current, cwd: this.workDir });
+				this.push({ type: 'session_ready', sessionId: this.current });
+			}
 			return;
 		}
 		if (this.mode === 'purchase') {
@@ -96,12 +114,25 @@ class ScriptedSession implements PoolSession {
 	}
 }
 
-function launchWith(mode: 'ok' | 'never-ready' | 'purchase' = 'ok') {
+function launchWith(mode: SessionMode = 'ok') {
 	const sessions: ScriptedSession[] = [];
 	const launch = async (model: FilterModel): Promise<PoolSession> => {
 		const session = new ScriptedSession(model.key, mode);
-		session.push({ type: 'session_started', sessionId: session.current, cwd: session.workDir });
-		session.push({ type: 'session_ready', sessionId: session.current });
+		if (mode === 'snapshot-ready') {
+			// lifecycle v2: hello, then a snapshot with sessionId and an idle state; no session_started line
+			session.push({ type: 'lifecycle_hello', version: 1, supported_versions: [1, 2] });
+			session.push({ type: 'lifecycle_snapshot', schema_version: 2, sessionId: session.current, state: 'idle' });
+		} else if (mode === 'snapshot-then-ready') {
+			session.push({ type: 'lifecycle_hello', version: 1, supported_versions: [1, 2] });
+			session.push({ type: 'lifecycle_snapshot', schema_version: 2, sessionId: session.current, state: null });
+			session.push({ type: 'session_ready', sessionId: session.current });
+		} else if (mode === 'snapshot-blocked') {
+			session.push({ type: 'lifecycle_hello', version: 1, supported_versions: [1, 2] });
+			session.push({ type: 'lifecycle_snapshot', schema_version: 2, sessionId: session.current, state: 'blocked_purchase_in_use' });
+		} else {
+			session.push({ type: 'session_started', sessionId: session.current, cwd: session.workDir });
+			session.push({ type: 'session_ready', sessionId: session.current });
+		}
 		sessions.push(session);
 		return session;
 	};
@@ -133,6 +164,90 @@ test('lease sends /new, waits for the new session id, deletes stale output.json 
 		await pool.close();
 	}
 	assert.ok(sessions.every((session) => session.closed));
+});
+
+test('initial launch accepts a ready lifecycle_snapshot as session start and ready (no session_started line)', async () => {
+	const { launch, sessions } = launchWith('snapshot-ready');
+	const pool = new ModelSessionPool({ models: [{ key: 'm1', name: 'M1' }], launch });
+	try {
+		await pool.start();
+		assert.equal(pool.snapshot()[0].state, 'idle');
+		assert.equal(pool.snapshot()[0].sessionId, 'chat-0');
+		const lease = await pool.lease({ listingId: 'A', excludedModels: new Set() });
+		assert.ok(lease);
+		assert.equal(lease.sessionId, 'chat-1');
+		assert.equal(lease.sessionEpoch, 1);
+		const run = await pool.runLease(lease, 'offer prompt with leaseId: ' + lease.leaseId + ' sessionEpoch: 1');
+		assert.equal(run.ok, true);
+		assert.equal(sessions[0].closed, false);
+	} finally {
+		await pool.close();
+	}
+});
+
+test('initial launch accepts hello, snapshot with null state, then session_ready', async () => {
+	const { launch } = launchWith('snapshot-then-ready');
+	const pool = new ModelSessionPool({ models: [{ key: 'm1', name: 'M1' }], launch });
+	try {
+		await pool.start();
+		assert.equal(pool.snapshot()[0].state, 'idle');
+		assert.equal(pool.snapshot()[0].sessionId, 'chat-0');
+		const lease = await pool.lease({ listingId: 'A', excludedModels: new Set() });
+		assert.ok(lease);
+		assert.equal(lease.sessionEpoch, 1);
+	} finally {
+		await pool.close();
+	}
+});
+
+test('a lifecycle_snapshot with a blocked_ state is not ready and recycles the seat', async () => {
+	const { launch } = launchWith('snapshot-blocked');
+	const pool = new ModelSessionPool({
+		models: [{ key: 'm1', name: 'M1' }],
+		launch,
+		newContextTimeoutMs: 20,
+	});
+	try {
+		await pool.start();
+		assert.equal(pool.snapshot()[0].state, 'dead');
+		assert.equal(await pool.lease({ listingId: 'A', excludedModels: new Set() }), null);
+	} finally {
+		await pool.close();
+	}
+});
+
+test('/new accepts a ready lifecycle_snapshot with a new sessionId (no session_ready line)', async () => {
+	const { launch, sessions } = launchWith('snapshot-ready');
+	const pool = new ModelSessionPool({ models: [{ key: 'm1', name: 'M1' }], launch });
+	try {
+		await pool.start();
+		const lease1 = await pool.lease({ listingId: 'A', excludedModels: new Set() });
+		assert.ok(lease1);
+		assert.equal(lease1.sessionId, 'chat-1');
+		const run = await pool.runLease(lease1, 'offer prompt with leaseId: ' + lease1.leaseId + ' sessionEpoch: 1');
+		assert.equal(run.ok, true);
+		const lease2 = await pool.lease({ listingId: 'B', excludedModels: new Set() });
+		assert.ok(lease2);
+		assert.equal(lease2.sessionId, 'chat-2');
+		assert.equal(lease2.sessionEpoch, 2);
+		assert.equal(sessions[0].sends[0], '/new');
+	} finally {
+		await pool.close();
+	}
+});
+
+test('/new accepts hello, snapshot with a new sessionId and null state, then session_ready', async () => {
+	const { launch } = launchWith('snapshot-then-ready');
+	const pool = new ModelSessionPool({ models: [{ key: 'm1', name: 'M1' }], launch });
+	try {
+		await pool.start();
+		const lease = await pool.lease({ listingId: 'A', excludedModels: new Set() });
+		assert.ok(lease);
+		assert.equal(lease.sessionId, 'chat-1');
+		assert.equal(lease.sessionEpoch, 1);
+	} finally {
+		await pool.close();
+	}
 });
 
 test('purchase_in_use recycles the seat and skips that model', async () => {
