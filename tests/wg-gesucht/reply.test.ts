@@ -390,3 +390,49 @@ test('reply command builder and verification command expose the bounded payload 
 	assert.ok(THREAD_VERIFICATION_EVAL_COMMAND.includes('last.text.slice(0,4000)'));
 	assert.equal(buildReplyPreSendGuardCommand(RECIPIENT, LISTING_TITLE).includes(PRE_SEND_GUARD_MARKER), false);
 });
+
+function extractBrowserNorm(command: string): (value: string) => string {
+	const start = command.indexOf('const norm=');
+	const end = command.indexOf(';const ', start);
+	assert.ok(start >= 0 && end > start, 'norm helper not found in generated command');
+	const expression = command.slice(start + 'const norm='.length, end);
+	return new Function('v', `return (${expression})(v)`);
+}
+
+test('generated browser normalization matches Node normalization for NBSP, CRLF and trailing spaces', () => {
+	const sample = 'Zeile\u00a0eins \r\nZeile zwei\t\n\nEnde ';
+	const expected = 'Zeile eins\nZeile zwei\n\nEnde';
+	const commands: Record<string, string> = {
+		verification: THREAD_VERIFICATION_EVAL_COMMAND,
+		openThread: buildOpenThreadCommand(LISTING_TITLE),
+		openReply: buildOpenReplyThreadCommand(LISTING_TITLE),
+		replyGuard: buildReplyPreSendGuardCommand(RECIPIENT, LISTING_TITLE)
+	};
+	const expectedCollapsed = 'zeile eins zeile zwei ende';
+	const expectedMap: Record<string, string> = {
+		verification: expected,
+		openThread: expectedCollapsed,
+		openReply: expectedCollapsed,
+		replyGuard: expectedCollapsed
+	};
+	for (const [name, command] of Object.entries(commands)) {
+		const norm = extractBrowserNorm(command);
+		assert.equal(norm(sample), expectedMap[name], `${name} browser norm`);
+		assert.ok(command.includes('\\u00a0'), `${name} keeps the NBSP pattern`);
+		assert.equal(command.includes('\\\\u00a0'), false, `${name} has no double-escaped NBSP pattern`);
+	}
+	assert.equal(
+		extractBrowserNorm(THREAD_VERIFICATION_EVAL_COMMAND)('a\u00a0b\r\nc \t\nd\t \n'),
+		messageTextNormalizedForTest('a\u00a0b\r\nc \t\nd\t \n')
+	);
+});
+
+function messageTextNormalizedForTest(value: string): string {
+	return value
+		.replace(/\u00a0/g, ' ')
+		.replace(/\r\n/g, '\n')
+		.split('\n')
+		.map((line) => line.replace(/[ \t]+$/g, ''))
+		.join('\n')
+		.trim();
+}
