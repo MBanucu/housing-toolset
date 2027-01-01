@@ -10,6 +10,7 @@ import { HousingToolsetError, isHousingToolsetError } from '../../src/core/error
 import { HousingLedger, type RequestRecord } from '../../src/core/ledger.ts';
 import {
 	messageTextSha256,
+	normalizeMessageText,
 	parseThreadVerificationPayload,
 	verifyThreadPayload
 } from '../../src/platforms/wg-gesucht/messages.ts';
@@ -399,21 +400,21 @@ function extractBrowserNorm(command: string): (value: string) => string {
 	return new Function('v', `return (${expression})(v)`);
 }
 
-test('generated browser normalization matches Node normalization for NBSP, CRLF and trailing spaces', () => {
-	const sample = 'Zeile\u00a0eins \r\nZeile zwei\t\n\nEnde ';
-	const expected = 'Zeile eins\nZeile zwei\n\nEnde';
+test('generated browser normalization matches Node normalization for NBSP, CRLF and trailing spaces', async () => {
+	const sample = 'Zeile\u00a0eins  \r\nZeile zwei\t\n\nEnde ';
+	const nodeNormalized = normalizeMessageText(sample);
+	const nodeCollapsed = nodeNormalized.replace(/\s+/g, ' ').trim().toLowerCase();
 	const commands: Record<string, string> = {
 		verification: THREAD_VERIFICATION_EVAL_COMMAND,
 		openThread: buildOpenThreadCommand(LISTING_TITLE),
 		openReply: buildOpenReplyThreadCommand(LISTING_TITLE),
 		replyGuard: buildReplyPreSendGuardCommand(RECIPIENT, LISTING_TITLE)
 	};
-	const expectedCollapsed = 'zeile eins zeile zwei ende';
 	const expectedMap: Record<string, string> = {
-		verification: expected,
-		openThread: expectedCollapsed,
-		openReply: expectedCollapsed,
-		replyGuard: expectedCollapsed
+		verification: nodeNormalized,
+		openThread: nodeCollapsed,
+		openReply: nodeCollapsed,
+		replyGuard: nodeCollapsed
 	};
 	for (const [name, command] of Object.entries(commands)) {
 		const norm = extractBrowserNorm(command);
@@ -421,18 +422,13 @@ test('generated browser normalization matches Node normalization for NBSP, CRLF 
 		assert.ok(command.includes('\\u00a0'), `${name} keeps the NBSP pattern`);
 		assert.equal(command.includes('\\\\u00a0'), false, `${name} has no double-escaped NBSP pattern`);
 	}
-	assert.equal(
-		extractBrowserNorm(THREAD_VERIFICATION_EVAL_COMMAND)('a\u00a0b\r\nc \t\nd\t \n'),
-		messageTextNormalizedForTest('a\u00a0b\r\nc \t\nd\t \n')
-	);
+	const verificationCommand = THREAD_VERIFICATION_EVAL_COMMAND;
+	const shaStart = verificationCommand.indexOf('const sha=');
+	const shaEnd = verificationCommand.indexOf(';const conv=', shaStart);
+	assert.ok(shaStart >= 0 && shaEnd > shaStart, 'sha helper not found in verification command');
+	const shaExpression = verificationCommand.slice(shaStart + 'const sha='.length, shaEnd);
+	const sha = new Function('v', `return (${shaExpression})(v)`);
+	const browserDigest = await sha(extractBrowserNorm(verificationCommand)(sample));
+	assert.equal(browserDigest, messageTextSha256(sample));
+	assert.equal(browserDigest, messageTextSha256(sample.normalize('NFC')));
 });
-
-function messageTextNormalizedForTest(value: string): string {
-	return value
-		.replace(/\u00a0/g, ' ')
-		.replace(/\r\n/g, '\n')
-		.split('\n')
-		.map((line) => line.replace(/[ \t]+$/g, ''))
-		.join('\n')
-		.trim();
-}

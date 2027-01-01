@@ -133,7 +133,7 @@ export function validTimestamp(text: string): boolean {
 	);
 }
 
-function normalizeMessageText(value: string): string {
+export function normalizeMessageText(value: string): string {
 	return value
 		.replace(/\u00a0/g, ' ')
 		.replace(/\r\n/g, '\n')
