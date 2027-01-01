@@ -162,8 +162,54 @@ function text(value: string | number | null | undefined): string {
 	return value === null || value === undefined ? '' : String(value).trim();
 }
 
+// The Mietangebot PDF renders `notes` with jsPDF Helvetica in
+// WinAnsiEncoding. Characters outside WinAnsi (for example emoji) are not
+// rendered or garble the line, so they are replaced by spaces here.
+const WIN_ANSI_EXTRA = new Set(Array.from('€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ'));
+const NOTES_DESCRIPTION_MAX = 600;
+
+function winAnsiOnly(value: string): string {
+	let out = '';
+	for (const char of value) {
+		const code = char.codePointAt(0) ?? 0;
+		if ((code >= 0x20 && code <= 0x7e) || (code >= 0xa0 && code <= 0xff) || WIN_ANSI_EXTRA.has(char)) {
+			out += char;
+		} else {
+			out += ' ';
+		}
+	}
+	return out;
+}
+
+function notesText(value: string): string {
+	return winAnsiOnly(value)
+		.replace(/\s+/g, ' ')
+		.replace(/\s+([,.;:!?)\]])/g, '$1')
+		.trim();
+}
+
+function trimNotesEnd(value: string): string {
+	return value.replace(/[\s,;:–—-]+$/u, '');
+}
+
+// Cut the description at a sentence or word boundary so the notes never stop
+// mid-word.
+function notesExcerpt(value: string, max = NOTES_DESCRIPTION_MAX): string {
+	const clean = notesText(value);
+	if (clean.length <= max) return clean;
+	const slice = clean.slice(0, max);
+	if (clean[max] !== ' ') {
+		let sentenceEnd = -1;
+		for (const match of slice.matchAll(/[.!?;](?=\s)/g)) sentenceEnd = match.index ?? -1;
+		if (sentenceEnd >= Math.floor(max / 2)) return slice.slice(0, sentenceEnd + 1);
+		const lastSpace = slice.lastIndexOf(' ');
+		if (lastSpace > 0) return trimNotesEnd(slice.slice(0, lastSpace));
+	}
+	return trimNotesEnd(slice);
+}
+
 function notesFrom(parts: Array<string | null | undefined>): string {
-	return parts.map((part) => (part ?? '').replace(/\s+/g, ' ').trim()).filter(Boolean).join(' — ');
+	return parts.map((part) => notesText(part ?? '')).filter(Boolean).join(' — ');
 }
 
 // Only an explicit statement sets the term. "unbefristet" contains the word
@@ -212,7 +258,7 @@ export function offerFormFromWgGesucht(listing: WgGesuchtListing): OfferForm {
 		notes: notesFrom([
 			listing.title,
 			listing.availableUntil ? `Frei bis: ${listing.availableUntil}` : '',
-			(listing.description ?? '').slice(0, 600),
+			notesExcerpt(listing.description ?? ''),
 		]),
 	};
 }
@@ -251,7 +297,7 @@ export function offerFormFromKleinanzeigen(listing: KleinanzeigenListing): Offer
 		noticePeriod: '',
 		tenantName: DEFAULT_TENANT_NAME,
 		flatRate: false,
-		notes: notesFrom([listing.title, (listing.description ?? '').slice(0, 600)]),
+		notes: notesFrom([listing.title, notesExcerpt(listing.description ?? '')]),
 	};
 }
 

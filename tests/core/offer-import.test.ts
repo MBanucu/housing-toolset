@@ -305,3 +305,105 @@ test('CLI offer-import needs exactly one URL and validates --lang', () => {
 	assert.equal(badLang.status, 2);
 	assert.match(badLang.stderr ?? '', /--lang must be de or en/);
 });
+
+function isWinAnsi(text: string): boolean {
+	const extra = new Set(Array.from('€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ'));
+	for (const char of text) {
+		const code = char.codePointAt(0) ?? 0;
+		if ((code >= 0x20 && code <= 0x7e) || (code >= 0xa0 && code <= 0xff) || extra.has(char)) continue;
+		return false;
+	}
+	return true;
+}
+
+test('notes strip non-WinAnsi characters such as emoji and keep WinAnsi text', () => {
+	const wgBase = {
+		title: 'Zimmer in WG 🌼',
+		description: 'Schönes Zimmer ✔ mit Küche, 500 € warm, 28 m² und „Balkon“',
+		location: null,
+		sizeSqm: null,
+		offerType: 'unknown',
+		totalRentEur: null,
+		rentEur: null,
+		sideCostsEur: null,
+		otherCostsEur: null,
+		depositEur: null,
+		availableFrom: null,
+		availableUntil: null,
+		posterName: null,
+	} as unknown as WgGesuchtListing;
+	const wg = offerFormFromWgGesucht(wgBase);
+	assert.equal(wg.notes.includes('🌼'), false, 'emoji title must be stripped');
+	assert.equal(wg.notes.includes('✔'), false, 'emoji description mark must be stripped');
+	assert.match(wg.notes, /Zimmer in WG/);
+	assert.match(wg.notes, /Küche, 500 € warm, 28 m² und „Balkon“/);
+	assert.equal(isWinAnsi(wg.notes), true, 'notes must contain only WinAnsi characters');
+
+	const kaBase = {
+		title: 'Möbliertes Zimmer ✅',
+		description: 'Hell und ruhig 🏡, 550 € warm, möbliert',
+		posterName: null,
+		location: null,
+		sizeSqm: null,
+		rooms: null,
+		coldRentEur: null,
+		operatingCostsEur: null,
+		heatingCostsEur: null,
+		warmRentEur: null,
+		depositEur: null,
+		availableFrom: null,
+	} as unknown as KleinanzeigenListing;
+	const ka = offerFormFromKleinanzeigen(kaBase);
+	assert.equal(ka.notes.includes('✅'), false, 'emoji title must be stripped');
+	assert.equal(ka.notes.includes('🏡'), false, 'emoji description must be stripped');
+	assert.match(ka.notes, /Möbliertes Zimmer/);
+	assert.match(ka.notes, /Hell und ruhig, 550 € warm, möbliert/);
+	assert.equal(isWinAnsi(ka.notes), true, 'notes must contain only WinAnsi characters');
+});
+
+test('long descriptions are cut at a word boundary, never mid-word', () => {
+	const wgBase = {
+		title: 'Zimmer',
+		description: 'Wort '.repeat(200),
+		location: null,
+		sizeSqm: null,
+		offerType: 'unknown',
+		totalRentEur: null,
+		rentEur: null,
+		sideCostsEur: null,
+		otherCostsEur: null,
+		depositEur: null,
+		availableFrom: null,
+		availableUntil: null,
+		posterName: null,
+	} as unknown as WgGesuchtListing;
+	const form = offerFormFromWgGesucht(wgBase);
+	const parts = form.notes.split(' — ');
+	assert.equal(parts[0], 'Zimmer');
+	assert.ok(parts[1].length <= 600, 'description part stays within 600 characters');
+	assert.ok(parts[1].endsWith('Wort'), 'cut must keep the last word whole');
+	assert.ok(!form.notes.endsWith('Wor'), 'notes must not stop mid-word');
+	assert.equal(isWinAnsi(form.notes), true);
+
+	// A comma-separated description with a mid-word cut at 600 stays a clean word.
+	const longKa = {
+		title: 'Zimmer in WG',
+		description: 'Zimmer mit Balkon und sehr guter Anbindung an die Uni, ' + 'viele Einkaufsmöglichkeiten und ruhige Nachbarn, '.repeat(20),
+		posterName: null,
+		location: null,
+		sizeSqm: null,
+		rooms: null,
+		coldRentEur: null,
+		operatingCostsEur: null,
+		heatingCostsEur: null,
+		warmRentEur: null,
+		depositEur: null,
+		availableFrom: null,
+	} as unknown as KleinanzeigenListing;
+	const kaForm = offerFormFromKleinanzeigen(longKa);
+	const kaDesc = kaForm.notes.split(' — ')[1];
+	assert.ok(kaDesc.length <= 600, 'description part stays within 600 characters');
+	assert.ok(longKa.description.startsWith(kaDesc));
+	assert.equal(longKa.description[kaDesc.length], ' ', 'cut must end at a word boundary');
+	assert.equal(/[,;:]$/.test(kaDesc), false, 'cut must not end with dangling punctuation');
+});
