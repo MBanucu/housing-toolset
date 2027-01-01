@@ -49,6 +49,15 @@ Michael Banucu
 
 ### Mandatory additions for every request
 
+**Prefilled Mietangebot link (mandatory in every housing message).** Run `offer-import` on the live listing URL and put the returned `link` into the exact draft, with this wording:
+
+```text
+Die vorausgefüllte Mietangebot-Vorlage auf meiner Website finden Sie hier:
+<link>
+```
+
+Check the generated link before you post the draft: decode the `#offer=` payload and confirm the address, rent split, warm rent, deposit and start date match the live listing; the tenant is `Michael Banucu`; landlord name/address/phone/email, rooms, term, notice period and heating stay empty unless the listing states them; `notes` is plain text without emoji. Never reuse a saved link from an earlier listing or another agent, and never hand-edit the payload. For a follow-up to an existing contact, send a short polled message with the same link instead of resending the first message.
+
 Append these two points (or their exact equivalent) before sending, because Michael's Jobcenter only covers the city of Karlsruhe and the written Zusicherung must cover moving costs as well:
 
 - `Bitte bestätigen Sie, dass die Wohnung in der Stadt Karlsruhe (Stadtkreis Karlsruhe) liegt und an eine Einzelperson vermietet wird, die Grundsicherung vom Jobcenter Karlsruhe bezieht; das Mietangebot ist für die Kostenprüfung durch das Jobcenter bestimmt.`
@@ -61,8 +70,8 @@ Known figures belong in the draft so the landlord can confirm or correct them, f
 ## Step 3: Prepare, show and approve the draft
 
 1. Check the listing is live, on an allowlisted platform host, city check `karlsruhe_city`, and the poster/recipient matches the draft. If not, stop before preparing.
-2. Run `prepare` (CLI or MCP) with the exact message text, platform, listing URL, listing id, recipient name, purpose `mietangebot` and actor. Use `--message-file` for the multi-line text so quoting cannot alter it. The result contains the request `id` and `message_sha256`; the ledger key `(platform, listing_id, purpose)` prevents a second contact for the same listing and purpose.
-3. Post the exact draft to the room for Michael: listing link, recipient, purpose, request id, full message text and SHA-256. Ask Michael explicitly whether he approves sending this exact draft to this listing.
+2. Run `prepare` (CLI or MCP) with the exact message text, platform, listing URL, listing id, recipient name, purpose `mietangebot` and actor. The message text must include the prefilled Mietangebot link from `offer-import`. Use `--message-file` for the multi-line text so quoting cannot alter it. The result contains the request `id` and `message_sha256`; the ledger key `(platform, listing_id, purpose)` prevents a second contact for the same listing and purpose.
+3. Post the exact draft to the room for Michael: listing link, recipient, purpose, request id, full message text (including the prefilled Mietangebot link) and SHA-256. Ask Michael explicitly whether he approves sending this exact draft to this listing.
 4. Wait for Michael's own reply or a unanimous poll under his poll rule. A unanimous poll under Michael's poll rule approves the exact draft; a non-unanimous poll, one agent's yes, a general search instruction, or an earlier approval for a different listing does not. If Michael wants a wording change, do not edit the stored draft: the existing key cannot be overwritten with a different hash; report the mismatch and follow his instruction on the existing draft.
 5. After Michael's approval or a unanimous poll for this draft, run `approve` with an approval reference (for example the room message id, Michael's approval, or the unanimous poll reference when Michael sets a poll as the approval step), approver `Michael`, the exact `message_sha256` and the listing id. The unanimous poll reference is the approval reference and no separate Michael reply is needed once the poll is unanimous. Approval is bound to the draft id, listing id, message hash, approver and timestamp; never invent or reuse an approval reference.
 
