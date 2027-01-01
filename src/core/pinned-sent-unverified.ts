@@ -90,6 +90,22 @@ export const PINNED_SENT_UNVERIFIED_CONFIRMATIONS: readonly PinnedSentUnverified
 			{ event: 'send_clicked', previousState: 'sending', newState: 'sending' },
 			{ event: 'sent_unverified', previousState: 'sending', newState: 'sent_unverified' }
 		]
+	},
+	{
+		requestId: 'c4631d7e-c953-4ba1-956a-ce0eb7e87a53',
+		platform: 'wg-gesucht',
+		sendStartedAt: '2027-01-01T18:04:13.671Z',
+		conversationId: '661117554',
+		platformMessageId: '1738135989',
+		threadUrl: 'https://www.wg-gesucht.de/nachricht.html?nachrichten-id=661117554',
+		messageSha256: 'b4ac106f7ab984f236fa62e6bf52927828bcaf9fedbe76c15493895846450b69',
+		recipientName: 'Mia Reinhard',
+		listingTitle: 'WG Zimmer nähe KIT',
+		auditTail: [
+			{ event: 'send_started', previousState: 'approved', newState: 'sending' },
+			{ event: 'send_clicked', previousState: 'sending', newState: 'sending' },
+			{ event: 'sent_unverified', previousState: 'sending', newState: 'sent_unverified' }
+		]
 	}
 ] as const;
 

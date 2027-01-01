@@ -14,6 +14,7 @@ import { test } from 'node:test';
 import { HousingToolsetError, isHousingToolsetError } from '../../src/core/errors.ts';
 import { HousingLedger, type RequestRecord } from '../../src/core/ledger.ts';
 import {
+	messageTextSha256,
 	parseThreadVerificationPayload,
 	verifyMessageInThreads,
 	verifyThreadPayload
@@ -143,7 +144,13 @@ type ThreadPayloadSpec = {
 	recipient?: string;
 	title?: string;
 	adCardText?: string | null;
-	messages?: Array<{ id?: string | null; text?: string; timestamp?: string }>;
+	messages?: Array<{
+		id?: string | null;
+		text?: string;
+		timestamp?: string;
+		textSha256?: string;
+		textLength?: number;
+	}>;
 };
 
 // Mirrors the bounded payload returned by THREAD_VERIFICATION_EVAL_COMMAND
@@ -158,7 +165,9 @@ function threadPayload(spec: ThreadPayloadSpec = {}): Record<string, unknown> {
 	).map((entry) => ({
 		id: entry.id === undefined ? MESSAGE_ID : entry.id,
 		text: entry.text ?? MESSAGE,
-		timestamp: entry.timestamp ?? SENT_AT
+		timestamp: entry.timestamp ?? SENT_AT,
+		...(entry.textSha256 === undefined ? {} : { textSha256: entry.textSha256 }),
+		...(entry.textLength === undefined ? {} : { textLength: entry.textLength })
 	}));
 	return { conversationId, title, adCardText, messages };
 }
@@ -347,31 +356,41 @@ test('happy path: guard, send and thread verification run in exactly one worker 
 	}
 });
 
-test('bounded payload cap keeps the worst case inside the 10,000-character eval limit', () => {
+test('bounded payload keeps the last message preview and full-text hash inside the 10,000-character eval limit', () => {
 	assert.equal(THREAD_MESSAGE_TEXT_CAP, 4000);
 	assert.equal(THREAD_RETRY_WAIT_MS, 2500);
 	assert.ok(THREAD_VERIFICATION_EVAL_COMMAND.includes(`.slice(0,${THREAD_MESSAGE_TEXT_CAP})`));
+	assert.ok(THREAD_VERIFICATION_EVAL_COMMAND.includes('crypto.subtle.digest'));
+	assert.ok(THREAD_VERIFICATION_EVAL_COMMAND.includes('textSha256'));
+	assert.ok(THREAD_VERIFICATION_EVAL_COMMAND.includes('older.text.length<=1000'));
 
-	// Worst case the eval can return: two own messages at the 4000-character cap,
-	// a 300-character title, a 500-character ad card text, 30-character message
-	// ids and 60-character timestamps. compactJson(JSON.stringify) must fit the
-	// daemon's 10,000-character cap or the payload truncates after the send.
-	const longText = (char: string) => char.repeat(THREAD_MESSAGE_TEXT_CAP);
+	// Worst case a future reply-batch payload can return: one short older own
+	// message (1000 chars), one last own message with a 4000-char preview plus
+	// its full-text SHA-256 and length, and bounded title/ad-card/id/timestamp
+	// fields. compactJson(JSON.stringify) must fit the 10,000-character cap.
+	const longText = `${'y'.repeat(THREAD_MESSAGE_TEXT_CAP)}12345678`;
 	const worstCase = threadPayload({
 		conversationId: '9'.repeat(20),
 		title: 'T'.repeat(300),
 		adCardText: 'A'.repeat(500),
 		messages: [
-			{ id: '1'.repeat(20), text: longText('x'), timestamp: `30.12.2026 ${'D'.repeat(49)}` },
-			{ id: '2'.repeat(20), text: longText('y'), timestamp: `30.12.2026 ${'D'.repeat(49)}` }
+			{ id: '1'.repeat(20), text: 'x'.repeat(1000), timestamp: `30.12.2026 ${'D'.repeat(49)}` },
+			{
+				id: '2'.repeat(20),
+				text: longText.slice(0, THREAD_MESSAGE_TEXT_CAP),
+				textSha256: messageTextSha256(longText),
+				textLength: longText.length,
+				timestamp: `30.12.2026 ${'D'.repeat(49)}`
+			}
 		]
 	});
 	const compact = JSON.stringify(worstCase);
 	assert.ok(compact.length <= 10_000, `worst-case payload is ${compact.length} characters`);
 	// Still room for newline/tab/quote escaping in a normal message.
-	assert.ok(compact.length < 9400, `worst-case payload has too little headroom: ${compact.length}`);
+	assert.ok(compact.length < 7000, `worst-case payload has too little headroom: ${compact.length}`);
 
-	// The worst-case payload still decodes and verifies against the approved text.
+	// The worst-case payload still decodes and verifies the long approved text
+	// through its SHA-256 even though the preview stops at the cap.
 	const decoded = parseThreadVerificationPayload(compact);
 	assert.ok(decoded);
 	assert.equal(decoded.messages.length, 2);
@@ -379,12 +398,11 @@ test('bounded payload cap keeps the worst case inside the 10,000-character eval 
 	const verified = verifyThreadPayload(decoded, {
 		recipientName: 'A',
 		listingTitle: 'T'.repeat(300),
-		messageText: longText('y')
+		messageText: longText
 	});
 	assert.equal(verified.found, true);
 	assert.equal(verified.conversationId, '9'.repeat(20));
 });
-
 test('thread payload decoding accepts compact JSON, trace-prefixed JSON and JSON-encoded strings, and rejects truncation', async () => {
 	const payload = threadPayload();
 	const decoded = parseThreadVerificationPayload(JSON.stringify(payload));

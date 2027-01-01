@@ -5,13 +5,18 @@
 // `/nachricht-senden.html`), never reads CSRF values or cookies, and never
 // logs secrets. Every state change goes through the SQLite ledger.
 //
-// One send is one worker batch in one tab: open the listing, run a pre-click
-// guard eval (logged-in contact link and contact box with the approved
-// recipient), click the contact link, fill the exact approved text, click the
-// visible send button, open the conversation list at `/nachrichten.html`,
-// open the matching conversation thread page from the list, and read a
-// bounded verification payload from that thread page in the same tab. The
-// worker closes the owned tab once at the end of the batch.
+// One send is one worker batch in one tab. A new-contact send opens the
+// listing, runs a pre-click guard eval (logged-in contact link and contact box
+// with the approved recipient), clicks the contact link, fills the exact
+// approved text, clicks the visible send button, opens the conversation list
+// at `/nachrichten.html`, opens the matching conversation thread page from the
+// list, and reads a bounded verification payload from that thread page in the
+// same tab. A `purpose=followup` draft replies inside the existing thread: it
+// opens the conversation list, requires one matching ad title, opens the
+// thread, runs a pre-send guard (conversation id, ad title, recipient, reply
+// field and unique submit button), fills the exact approved text there, clicks
+// the reply submit button, and verifies in the same thread. The worker closes
+// the owned tab once at the end of the batch.
 //
 // The real Browser MCP `eval` prints `compactJson(result)` capped at 10,000
 // characters by default, and the worker's tool output prefixes it with a
@@ -76,6 +81,11 @@ export const CONTACT_OPEN_SELECTOR = WG_CONTACT_OPEN_SELECTOR;
 export const CONTACT_LINK_SELECTOR = WG_MODAL_CONTACT_LINK_SELECTOR;
 export const MESSAGE_FIELD_SELECTOR = '#message_input';
 export const SUBMIT_BUTTON_SELECTOR = '#messenger_form button[type=submit]';
+// Existing-thread reply form on `/nachricht.html?nachrichten-id=<id>`:
+// form#message_input_container with textarea#message_input and one visible
+// submit button. Checked read-only on four logged-in threads on 2027-01-01.
+export const REPLY_MESSAGE_FIELD_SELECTOR = '#message_input';
+export const REPLY_SUBMIT_BUTTON_SELECTOR = '#message_input_container button[type=submit]';
 
 export const WG_VIEWPORT_COMMAND =
 	'cdp Emulation.setDeviceMetricsOverride {"width":960,"height":1040,"deviceScaleFactor":1,"mobile":false}';
@@ -115,6 +125,16 @@ export const OPEN_THREAD_MARKER = 'WGG_OPEN_THREAD';
 // The send click already happened, so the adapter ends terminal
 // `sent_unverified`.
 export const THREAD_NOT_FOUND_MARKER = 'POST_SEND_THREAD_NOT_FOUND';
+// Existing-thread reply flow: list match must be unique before any click; the
+// thread pre-send guard checks the conversation id, ad title and recipient, the
+// visible reply textarea and one visible submit button before any fill or
+// click. Both failures are pre-send and release the draft back to approved.
+export const OPEN_REPLY_THREAD_MARKER = 'WGG_OPEN_REPLY_THREAD';
+export const REPLY_THREAD_NOT_UNIQUE_MARKER = 'PRE_SEND_REPLY_THREAD_NOT_FOUND';
+export const REPLY_PRE_SEND_GUARD_MARKER = 'PRE_SEND_REPLY_GUARD_FAILED';
+// Command index of the reply submit click in buildReplyCommands; failures at a
+// lower index cannot have reached the platform.
+export const WG_REPLY_SUBMIT_COMMAND_INDEX = 6;
 
 export const CONTACT_WAIT_MS = 3000;
 export const SEND_WAIT_MS = 3000;
@@ -124,9 +144,14 @@ export const THREAD_WAIT_MS = 3500;
 // first read sees the list page and the second read after this wait gets the
 // thread payload instead of ending terminal sent_unverified.
 export const THREAD_RETRY_WAIT_MS = 2500;
-// Per-message text cap keeps the bounded payload (two messages, ad card title
-// and text) inside the daemon's 10,000-character eval cap.
+// Per-message preview cap keeps the bounded payload inside the daemon's
+// 10,000-character eval cap. The full normalized text is also hashed in the
+// browser (SHA-256) with its length, so approved messages up to the ledger
+// limit (20,000 characters) verify without returning their full text. Only the
+// last own message is hashed; an older own message is returned only when it is
+// short enough (1000 characters).
 export const THREAD_MESSAGE_TEXT_CAP = 4000;
+export const THREAD_OLDER_MESSAGE_TEXT_CAP = 1000;
 
 export function buildPreSendGuardCommand(recipientName: string): string {
 	const wanted = normalizeName(recipientName);
@@ -151,18 +176,38 @@ export function buildOpenThreadCommand(listingTitle: string): string {
 	return `eval (()=>{/* ${OPEN_THREAD_MARKER} */const want=${JSON.stringify(wanted)};const norm=(v)=>String(v||'').replace(/\\u00a0/g,' ').replace(/\\s+/g,' ').trim().toLowerCase();const pref=(v)=>norm(v).replace(/[\\u2026.]+$/,'').slice(0,40);const items=[...document.querySelectorAll('div.panel-body[data-conversation_id]')];for(const item of items){const titleEl=item.querySelector('.conversations_list_ad_title');const t=norm(titleEl?titleEl.textContent:'');const match=t&&(t.includes(want)||want.includes(t)||(pref(t).length>=20&&pref(t)===pref(want)));if(!match)continue;const link=item.querySelector('a.link-conversation-list[href*="/nachricht.html"]');if(!link)continue;setTimeout(()=>link.click(),100);return {opened:true,conversationId:item.getAttribute('data-conversation_id')}}throw new Error('${THREAD_NOT_FOUND_MARKER}')})()`;
 }
 
+// Existing-thread reply path: open the conversation list, find exactly one
+// conversation whose ad title matches, click it, then guard the open thread
+// before any fill or click. The unique-match requirement stops a duplicate ad
+// title from selecting an arbitrary conversation. The pre-send guard checks the
+// hidden conversation id (digits only and equal to the URL parameter), the ad
+// card title, the approved recipient in the ad card text, a visible reply
+// textarea and one visible submit button. On failure the worker stops before
+// any fill or click and `runGuardedSend` releases `sending -> approved` with a
+// `pre_send_check_failed` audit row.
+export function buildOpenReplyThreadCommand(listingTitle: string): string {
+	const wanted = normalizeSpace(listingTitle).toLowerCase();
+	return `eval (()=>{/* ${OPEN_REPLY_THREAD_MARKER} */const want=${JSON.stringify(wanted)};const norm=(v)=>String(v||'').replace(/\\\\u00a0/g,' ').replace(/\\\\s+/g,' ').trim().toLowerCase();const pref=(v)=>norm(v).replace(/[\\\\u2026.]+$/,'').slice(0,40);const items=[...document.querySelectorAll('div.panel-body[data-conversation_id]')];const matches=[];for(const item of items){const titleEl=item.querySelector('.conversations_list_ad_title');const t=norm(titleEl?titleEl.textContent:'');const match=t&&(t.includes(want)||want.includes(t)||(pref(t).length>=20&&pref(t)===pref(want)));if(!match)continue;const link=item.querySelector('a.link-conversation-list[href*="/nachricht.html"]');if(!link)continue;matches.push({item,link})}if(matches.length!==1)throw new Error('${REPLY_THREAD_NOT_UNIQUE_MARKER}');const {item,link}=matches[0];setTimeout(()=>link.click(),100);return {opened:true,conversationId:item.getAttribute('data-conversation_id')}})()`;
+}
+
+export function buildReplyPreSendGuardCommand(recipientName: string, listingTitle: string): string {
+	const wantedName = normalizeName(recipientName);
+	const wantedTitle = normalizeSpace(listingTitle).toLowerCase();
+	return `eval (()=>{/* ${REPLY_PRE_SEND_GUARD_MARKER} */const visible=${VISIBLE_HELPER};const norm=(v)=>String(v||'').replace(/\\\\u00a0/g,' ').replace(/\\\\s+/g,' ').trim().toLowerCase();const wantTitle=${JSON.stringify(wantedTitle)};const wantName=${JSON.stringify(wantedName)};const fail=()=>{throw new Error('${REPLY_PRE_SEND_GUARD_MARKER}')};if(location.pathname!=='/nachricht.html')fail();const conv=document.querySelector('#message_input_container input#conversation_id')||document.querySelector('input#conversation_id');const convId=conv?String(conv.value||'').trim():'';if(!convId||convId.length>20||![...convId].every((c)=>c>='0'&&c<='9'))fail();const urlId=new URLSearchParams(location.search).get('nachrichten-id');if(urlId!==convId)fail();const card=document.querySelector('.conversation_ad_card');if(!card)fail();const titleEl=card.querySelector('.conversation_ad_card_title');const title=titleEl?norm(titleEl.innerText||titleEl.textContent||''):'';if(!title||!(title===wantTitle||title.includes(wantTitle)||wantTitle.includes(title)))fail();const cardText=norm(card.innerText||card.textContent||'');if(!cardText.includes(wantName))fail();const field=document.querySelector('#message_input_container textarea#message_input');if(!field||!visible(field))fail();const buttons=[...document.querySelectorAll('#message_input_container button[type=submit]')];if(buttons.length!==1||!visible(buttons[0]))fail();return {conversationId:convId,titleReady:true,replyReady:true}})()`;
+}
+
 // Bounded verification payload from the open thread page in the same tab: the
-// hidden conversation id, the ad card title and text (recipient), and the last
-// two own (`my_message`) text messages with their text (capped at 4000
-// characters) and the timestamp of their message group. One
-// `.last_message_selector` group can hold several message divs (for example a
-// message with attachments), so the eval walks every own message div in each
-// group that carries `.message_text`. The 4000-character cap keeps two
-// messages plus the 300-character title and 500-character ad card text inside
-// the daemon's 10,000-character eval cap. JSON-encoded by the daemon's
-// compactJson; no tokens, cookies or account identifiers are read.
+// hidden conversation id, the ad card title and text (recipient), the last own
+// (`my_message`) message with a 4000-character text preview, full normalized
+// length and SHA-256, and the timestamp of its message group. The previous own
+// message is returned only when it is at most 1000 characters (one
+// `.last_message_selector` group can hold several message divs, for example a
+// message with attachments). The preview keeps the worst-case payload inside
+// the daemon's 10,000-character eval cap; the full-text digest verifies
+// approved messages up to the ledger's 20,000-character limit. JSON-encoded by
+// the daemon's compactJson; no tokens, cookies or account identifiers are read.
 export const THREAD_VERIFICATION_EVAL_COMMAND =
-	String.raw`eval (()=>{const norm=(v)=>String(v||'').replace(/\u00a0/g,' ').replace(/\r\n/g,'\n').split('\n').map((l)=>l.replace(/[ \t]+$/g,'')).join('\n').trim();const space=(v)=>String(v||'').replace(/\s+/g,' ').trim();const conv=document.querySelector('input#conversation_id');const card=document.querySelector('.conversation_ad_card');const titleEl=card?card.querySelector('.conversation_ad_card_title'):null;const adCardText=card?space(card.innerText||card.textContent||'').slice(0,500):'';const title=titleEl?space(titleEl.innerText||titleEl.textContent||'').slice(0,300):'';const messages=[];for(const block of Array.from(document.querySelectorAll('#messages_container .last_message_selector'))){const tsEl=block.querySelector('#message_timestamp');const timestamp=space(tsEl?tsEl.innerText||tsEl.textContent||'':'').slice(0,60);for(const el of Array.from(block.querySelectorAll('div[id^="last_message_id_"]'))){if(!el.classList.contains('message')||!el.classList.contains('my_message'))continue;const textEl=el.querySelector('.message_text');if(!textEl)continue;const id=(el.id||'').replace(/^last_message_id_/,'').slice(0,30);messages.push({id,text:norm(textEl.innerText||textEl.textContent||'').slice(0,4000),timestamp})}}return {conversationId:conv?String(conv.value||'').trim().slice(0,30):'',title,adCardText,messages:messages.slice(-2)}})()`;
+	String.raw`eval (async()=>{const norm=(v)=>String(v||'').replace(/\\u00a0/g,' ').replace(/\\r\\n/g,'\\n').split('\\n').map((l)=>l.replace(/[ \\t]+$/g,'')).join('\\n').trim();const space=(v)=>String(v||'').replace(/\\s+/g,' ').trim();const sha=async(v)=>{if(typeof crypto==='undefined'||!crypto.subtle||typeof TextEncoder==='undefined')return '';const d=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(v));return Array.from(new Uint8Array(d)).map((b)=>b.toString(16).padStart(2,'0')).join('')};const conv=document.querySelector('input#conversation_id');const card=document.querySelector('.conversation_ad_card');const titleEl=card?card.querySelector('.conversation_ad_card_title'):null;const adCardText=card?space(card.innerText||card.textContent||'').slice(0,500):'';const title=titleEl?space(titleEl.innerText||titleEl.textContent||'').slice(0,300):'';const own=[];for(const block of Array.from(document.querySelectorAll('#messages_container .last_message_selector'))){const tsEl=block.querySelector('#message_timestamp');const timestamp=space(tsEl?tsEl.innerText||tsEl.textContent||'':'').slice(0,60);for(const el of Array.from(block.querySelectorAll('div[id^="last_message_id_"]'))){if(!el.classList.contains('message')||!el.classList.contains('my_message'))continue;const textEl=el.querySelector('.message_text');if(!textEl)continue;const id=(el.id||'').replace(/^last_message_id_/,'').slice(0,30);own.push({id,text:norm(textEl.innerText||textEl.textContent||''),timestamp})}}const messages=[];const last=own[own.length-1];if(last){const older=own.length>1?own[own.length-2]:null;if(older&&older.text.length<=1000)messages.push(older);const digest=await sha(last.text);const entry={id:last.id,text:last.text.slice(0,4000),textLength:last.text.length,timestamp:last.timestamp};if(digest)entry.textSha256=digest;messages.push(entry)}return {conversationId:conv?String(conv.value||'').trim().slice(0,30):'',title,adCardText,messages}})()`;
 
 // The worker stops the batch, keeps the single tab open and returns
 // human_check_required when one of these URL patterns is reached.
@@ -204,10 +249,11 @@ export type SendPagePort = {
 // `logged-in` requires the re-read listing HTML to show the logged-in state
 // and poster name (saved or browser-authenticated HTML). `public` is for the
 // live entrypoint, where the re-read is one plain public HTTP GET without
-// cookies: it still checks liveness, listing id, city, title and contact link,
-// and the batch's own pre-click guard is the login and recipient gate (a
-// logged-out page hides the recipient name, so the guard stops the batch
-// before the contact link is clicked).
+// cookies: it still checks liveness, listing id, city, title and (for a
+// new-contact draft) a contact link, and the batch's own pre-click guard is the
+// login and recipient gate (a logged-out page hides the recipient name, so the
+// guard stops the batch before the contact link is clicked). A followup does
+// not need the contact link because it replies inside the existing thread.
 export type ListingCheckMode = 'logged-in' | 'public';
 
 export type GuardedSendOptions = {
@@ -270,6 +316,38 @@ export function buildSendCommands(
 		`wait ${THREAD_RETRY_WAIT_MS}`,
 		THREAD_VERIFICATION_EVAL_COMMAND
 	];
+}
+
+/** Browser commands for a followup inside an existing conversation thread. */
+export function buildReplyCommands(
+	messageText: string,
+	recipientName: string,
+	listingTitle: string
+): string[] {
+	return [
+		`goto ${MESSAGES_URL}`,
+		`wait ${LIST_WAIT_MS}`,
+		buildOpenReplyThreadCommand(listingTitle),
+		`wait ${THREAD_WAIT_MS}`,
+		buildReplyPreSendGuardCommand(recipientName, listingTitle),
+		`fill ${JSON.stringify(REPLY_MESSAGE_FIELD_SELECTOR)} ${JSON.stringify(messageText)}`,
+		`click ${JSON.stringify(REPLY_SUBMIT_BUTTON_SELECTOR)}`,
+		`wait ${SEND_WAIT_MS}`,
+		`goto ${MESSAGES_URL}`,
+		`wait ${LIST_WAIT_MS}`,
+		buildOpenThreadCommand(listingTitle),
+		`wait ${THREAD_WAIT_MS}`,
+		THREAD_VERIFICATION_EVAL_COMMAND,
+		`wait ${THREAD_RETRY_WAIT_MS}`,
+		THREAD_VERIFICATION_EVAL_COMMAND
+	];
+}
+
+/** True when the reply batch stopped at the list match or thread guard before fill/click. */
+export function isReplyPreSendGateFailure(result: WorkerRunResult): boolean {
+	if (result.ok) return false;
+	const text = `${result.message ?? ''}\n${result.output ?? ''}`;
+	return text.includes(REPLY_PRE_SEND_GUARD_MARKER) || text.includes(REPLY_THREAD_NOT_UNIQUE_MARKER);
 }
 
 /** The verification payload is the last output of the single send batch. */
@@ -338,6 +416,38 @@ export function classifySendBatchFailure(
 		preSendProof,
 		workerStep: parsed?.step ?? null,
 		workerError
+	};
+}
+
+export type ReplyBatchFailure = {
+	failedCommandIndex: number | null;
+	failedCommandKind: string | null;
+	failureStage: 'before_reply_submit' | 'reply_submit_uncertain' | 'after_reply_submit' | 'unknown';
+	preSendProof: boolean;
+	workerStep: number | null;
+	workerError: string;
+};
+
+/** Locate a failed command in the reply batch; indices below the submit click cannot have sent. */
+export function classifyReplyBatchFailure(
+	result: WorkerRunResult,
+	commands: string[],
+	messageText: string
+): ReplyBatchFailure {
+	const base = classifySendBatchFailure(result, commands, messageText);
+	const index = base.failedCommandIndex;
+	const beforeSubmit = index !== null && index >= 0 && index < WG_REPLY_SUBMIT_COMMAND_INDEX;
+	let failureStage: ReplyBatchFailure['failureStage'] = 'unknown';
+	if (beforeSubmit) failureStage = 'before_reply_submit';
+	else if (index === WG_REPLY_SUBMIT_COMMAND_INDEX) failureStage = 'reply_submit_uncertain';
+	else if (index !== null && index > WG_REPLY_SUBMIT_COMMAND_INDEX) failureStage = 'after_reply_submit';
+	return {
+		failedCommandIndex: base.failedCommandIndex,
+		failedCommandKind: base.failedCommandKind,
+		failureStage,
+		preSendProof: beforeSubmit,
+		workerStep: base.workerStep,
+		workerError: base.workerError
 	};
 }
 
@@ -451,6 +561,7 @@ export async function runGuardedSend(
 	}
 	const actor = options.actor ?? options.agent;
 	const listingCheck: ListingCheckMode = options.listingCheck ?? 'logged-in';
+	const isFollowup = record.purpose === 'followup';
 
 	// 1. State, approval binding and message hash, before any browser work.
 	assertTransition(record.state, 'sending');
@@ -562,7 +673,10 @@ export async function runGuardedSend(
 	if (!listing.title) {
 		failPreSend(ledger, record, 'listing_title_missing', 'listing page has no title to verify the thread', actor);
 	}
-	if (!listing.hasContactLink) {
+	// A followup replies inside the existing conversation thread; the listing no
+	// longer needs a contact button (after the first message it shows
+	// "Unterhaltung ansehen"). The reply pre-send guard checks the thread itself.
+	if (!isFollowup && !listing.hasContactLink) {
 		failPreSend(ledger, record, 'contact_form_missing', 'listing page has no contact link', actor);
 	}
 
@@ -576,7 +690,9 @@ export async function runGuardedSend(
 	//    thread page and read its verification payload from the same tab.
 	//    From the first command of this batch on, the outcome is uncertain
 	//    unless the thread is verified in the platform's own thread page.
-	const sendCommands = buildSendCommands(ref.url, record.message_text, record.recipient_name, listing.title);
+	const sendCommands = isFollowup
+		? buildReplyCommands(record.message_text, record.recipient_name, listing.title)
+		: buildSendCommands(ref.url, record.message_text, record.recipient_name, listing.title);
 	const batch = await runWorker(options.worker, options.agent, sendCommands);
 
 	const batchChallenge = challengeFromWorker(batch, ref.url);
@@ -593,10 +709,25 @@ export async function runGuardedSend(
 			pageTitle: batchChallenge.pageTitle
 		});
 	}
+	// A followup list/thread guard failure happened before any fill or click.
+	// Nothing reached the platform; release the draft back to approved.
+	if (isFollowup && isReplyPreSendGateFailure(batch)) {
+		ledger.releasePreSendCheck(record.id, {
+			reason: 'existing-thread reply pre-send guard failed before any fill or send click',
+			actor,
+			stage: 'reply_pre_send_guard',
+			batchCode: batch.code ?? 'tool_error'
+		});
+		throw new HousingToolsetError(
+			'pre_send_check_failed',
+			'WG-Gesucht reply pre-send check failed before any fill or send click; the draft stays approved and can be retried',
+			{ requestId: record.id, state: 'approved', code: batch.code ?? 'tool_error' }
+		);
+	}
 	// The pre-click guard failed: Chrome is logged out, or the listing does not
 	// show the approved recipient. Nothing was clicked, filled or sent, so the
 	// draft goes back to approved and can be sent again after login.
-	if (isLoginGateFailure(batch)) {
+	if (!isFollowup && isLoginGateFailure(batch)) {
 		ledger.releaseLoginRequired(record.id, {
 			reason: 'page not ready, login required, or approved recipient/contact target not shown before any click: pre-send readiness/guard failed',
 			actor
@@ -608,7 +739,9 @@ export async function runGuardedSend(
 		);
 	}
 	if (!batch.ok) {
-		const failure = classifySendBatchFailure(batch, sendCommands, record.message_text);
+		const failure = isFollowup
+			? classifyReplyBatchFailure(batch, sendCommands, record.message_text)
+			: classifySendBatchFailure(batch, sendCommands, record.message_text);
 		ledger.recordEvent(record.id, {
 			event: 'send_error',
 			reason: `browser worker error in the send batch: ${batch.code ?? 'tool_error'}`,
@@ -620,6 +753,19 @@ export async function runGuardedSend(
 		// draft back to approved so it can be retried, instead of becoming
 		// terminal sent_unverified.
 		if (failure.preSendProof) {
+			if (isFollowup) {
+				ledger.releasePreSendCheck(record.id, {
+					reason: `pre-send failure before reply submit click: ${batch.code ?? 'tool_error'}`,
+					actor,
+					stage: 'before_reply_submit',
+					batchCode: batch.code ?? 'tool_error'
+				});
+				throw new HousingToolsetError(
+					'pre_send_check_failed',
+					'WG-Gesucht reply batch stopped before the send click; the draft stays approved and can be retried',
+					{ requestId: record.id, state: 'approved', code: batch.code ?? 'tool_error' }
+				);
+			}
 			ledger.releaseLoginRequired(record.id, {
 				reason: `pre-send failure before contact click: ${batch.code ?? 'tool_error'}`,
 				actor
