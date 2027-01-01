@@ -12,9 +12,15 @@
 // and cli/src/lifecycle/session-facts.ts): `/new` rotates the chat id, so the
 // v2 lifecycle stream emits `session_ended` (reason session_switched) for the
 // old id, then `session_started` for a new session id, then `session_ready`
-// for that same new id. The supervisor waits for the new `session_started` +
-// `session_ready` pair before it sends any offer prompt. The work dir and
-// AGENTS.md stay across `/new` because `/new` only clears the chat state.
+// for that same new id. A subscriber that connects after the start (as the
+// pool does) does not get `session_started`; it gets `lifecycle_hello` and
+// `lifecycle_snapshot` with the non-empty `sessionId` and the derived `state`
+// (null until ready, `idle`/`working` when ready, `blocked_*` when not
+// usable). The supervisor accepts a `lifecycle_snapshot` with a non-empty
+// session id as session start, and accepts it as ready when its state is
+// non-null and not `blocked_*`, for both the initial launch and `/new`. The
+// work dir and AGENTS.md stay across `/new` because `/new` only clears the
+// chat state.
 
 import { randomUUID } from 'node:crypto';
 import type { CommandRunner, LifecycleStreamEvent } from './freebuff-live-session.ts';
@@ -119,6 +125,29 @@ function isPurchaseInUseEvent(event: LifecycleStreamEvent): boolean {
 
 function sameSessionId(event: LifecycleStreamEvent, sessionId: string): boolean {
 	return typeof event.sessionId !== 'string' || event.sessionId === sessionId;
+}
+
+/** Session id announced by `session_started` or by a `lifecycle_snapshot`. */
+function startedSessionId(event: LifecycleStreamEvent): string | null {
+	if (typeof event.sessionId !== 'string' || event.sessionId === '') return null;
+	if (event.type === 'session_started' || event.type === 'lifecycle_snapshot') return event.sessionId;
+	return null;
+}
+
+/**
+ * True when the event says the session is ready to take a prompt. A
+ * `lifecycle_snapshot` counts as ready only with a non-empty, non-`blocked_*`
+ * state for the same session id.
+ */
+function isReadyEvent(event: LifecycleStreamEvent, sessionId: string, strictSessionId: boolean): boolean {
+	if (strictSessionId ? event.sessionId !== sessionId : !sameSessionId(event, sessionId)) return false;
+	if (event.type === 'session_ready') return true;
+	if (event.type === 'lifecycle_snapshot') {
+		return typeof event.state === 'string'
+			&& event.state !== ''
+			&& !event.state.startsWith('blocked_');
+	}
+	return false;
 }
 
 /**
@@ -283,9 +312,8 @@ export class ModelSessionPool {
 		try {
 			for await (const event of session.readEvents()) {
 				slot.events.push(event);
-				if (event.type === 'session_started' && typeof event.sessionId === 'string') {
-					slot.sessionId = event.sessionId;
-				}
+				const started = startedSessionId(event);
+				if (started !== null) slot.sessionId = started;
 				for (const wake of [...slot.waiters]) wake();
 			}
 		} catch (error) {
@@ -344,15 +372,15 @@ export class ModelSessionPool {
 			const startedEvent = await this.waitEvent(
 				slot,
 				0,
-				(event) => event.type === 'session_started' && typeof event.sessionId === 'string',
+				(event) => startedSessionId(event) !== null,
 				this.newContextTimeoutMs,
-				'initial session_started',
+				'initial session_started or lifecycle_snapshot',
 			);
-			const sessionId = String(startedEvent.event.sessionId);
+			const sessionId = startedSessionId(startedEvent.event) as string;
 			await this.waitEvent(
 				slot,
-				startedEvent.index + 1,
-				(event) => event.type === 'session_ready' && sameSessionId(event, sessionId),
+				startedEvent.index,
+				(event) => isReadyEvent(event, sessionId, false),
 				this.newContextTimeoutMs,
 				'initial session_ready',
 			);
@@ -474,8 +502,9 @@ export class ModelSessionPool {
 
 	/**
 	 * Send `/new` to the seat and wait for the new context:
-	 *   session_started with a session id different from the old one,
-	 *   then session_ready for that same new id.
+	 *   session_started or lifecycle_snapshot with a session id different from
+	 *   the old one, then session_ready or a ready lifecycle_snapshot for that
+	 *   same new id.
 	 * Afterwards remove stale output.json (file fence) before any prompt.
 	 */
 	private async resetContext(slot: Slot): Promise<string | null> {
@@ -487,17 +516,18 @@ export class ModelSessionPool {
 		const started = await this.waitEvent(
 			slot,
 			before,
-			(event) => event.type === 'session_started'
-				&& typeof event.sessionId === 'string'
-				&& event.sessionId !== previousSessionId,
+			(event) => {
+				const id = startedSessionId(event);
+				return id !== null && id !== previousSessionId;
+			},
 			this.newContextTimeoutMs,
-			'/new session_started',
+			'/new session_started or lifecycle_snapshot',
 		);
-		const newSessionId = String(started.event.sessionId);
+		const newSessionId = startedSessionId(started.event) as string;
 		await this.waitEvent(
 			slot,
-			started.index + 1,
-			(event) => event.type === 'session_ready' && event.sessionId === newSessionId,
+			started.index,
+			(event) => isReadyEvent(event, newSessionId, true),
 			this.newContextTimeoutMs,
 			'/new session_ready',
 		);

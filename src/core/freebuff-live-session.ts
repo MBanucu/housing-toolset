@@ -22,7 +22,7 @@ export interface LifecycleStreamEvent {
 	ts?: number;
 	sessionId?: string;
 	type: string;
-	state?: string;
+	state?: string | null;
 	status?: string;
 	outcome?: string;
 	turnId?: string;
